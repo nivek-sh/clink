@@ -2,7 +2,7 @@
 
 > Always-on-top interactive notifications for when your AI agent needs you.
 
-**clink** is an [MCP](https://modelcontextprotocol.io) server paired with a small desktop app. When an AI agent (Claude Code, T3 Code, or any MCP-compatible client) needs input from you, clink shows a floating card *on top of everything* — even over fullscreen games or videos — so you can answer without switching context.
+**clink** is a single-binary Windows desktop app and [MCP](https://modelcontextprotocol.io) server built in Rust (`gpui` + `rmcp`). When an AI agent (T3 Code, Claude Code, or any MCP-compatible client) needs input from you, clink shows a floating card *on top of everything* — without stealing focus from borderless fullscreen games or videos — so you can answer without switching context.
 
 It was originally designed for [T3 Code](https://github.com/pingdotgg/t3code), but any model or MCP client can use it.
 
@@ -10,29 +10,42 @@ It was originally designed for [T3 Code](https://github.com/pingdotgg/t3code), b
 
 You leave an AI agent working and start playing a game, watching a video, or simply get distracted. The agent stops to ask you something… and sits there waiting for minutes (or hours) without you noticing. Sound notifications are easy to miss or ignore, and switching windows to answer interrupts whatever you were doing.
 
-## The idea
+## How it works
 
-- **Instant questions:** when the agent needs a decision, a card appears in a corner of the screen with:
+- **Instant questions (`ask`):** when the agent needs a decision, a card appears in your chosen corner of the screen with:
   - a free-form question (text input),
   - options to choose from (e.g. `A`, `B`, `C`), and/or
   - both: options plus a custom answer.
-- **It doesn't close on its own:** the card stays visible until you:
-  1. answer via text,
-  2. pick an option, or
-  3. press **View**, which takes you to the originating app (terminal, T3 Code, etc.) to answer *in place*; clink then closes and the question is shown in the original app as usual.
-- **Completion notice:** the agent can also notify you when it has finished its work.
-- **Everything is triggered by the AI** through the MCP tools.
+- **Stays visible until you act:** a question card never auto-dismisses. You can:
+  1. **Answer** directly via text and/or an option,
+  2. **Close (`✕`)** to dismiss the card and stay in what you were doing (the agent falls back to its native prompt), or
+  3. **View** to dismiss the card and bring the originating app (T3 Code, terminal, etc.) to the foreground so you can answer *in place*.
+- **Stacked cards:** multiple agents asking at the same time stack cleanly, each labeled with its origin.
+- **No-disturb when already looking:** if the originating app is already in the foreground, clink skips the overlay and lets the app handle it natively.
+- **Completion notice (`notify_done`):** notifies you when the agent finishes its work and auto-dismisses after a few seconds.
+- **Exclusive fullscreen fallback:** plays a notification sound when Windows reports an exclusive fullscreen DirectX session that bypasses the desktop compositor.
+
+## Architecture
+
+clink ships as a single Windows executable (`clink.exe`) with two modes:
+
+- `clink.exe` — resident system-tray app that owns your configuration and renders the overlay cards.
+- `clink.exe mcp` — stdio MCP server configured in your AI client; connects to the running app over a local Windows Named Pipe (and starts it automatically if needed).
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, MCP tool contract, IPC design, and implementation roadmap.
 
 ## Human-only configuration (not modifiable by the AI)
 
-clink's configuration belongs to the user and is **not exposed via MCP**:
+clink's configuration belongs strictly to the user and is **never exposed via MCP**:
 
-- Notification position: top-right, top-left, bottom-right, or bottom-left.
-- Enable/disable notifications, even while the MCP server stays active (in that case the agent falls back to its app's normal flow).
+- Enable/disable notifications, even while the MCP server stays active (the agent falls back to its app's normal flow).
+- Notification corner: top-right, top-left, bottom-right, or bottom-left.
+- Auto-dismiss timeout for completion notices.
+- Exclusive-fullscreen fallback sound.
 
 ## Status
 
-🚧 Early design. No working code yet.
+🚧 Early development — architecture documented and Rust crate scaffolded.
 
 ## License
 

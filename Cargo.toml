@@ -1,0 +1,9 @@
+[package]
+name = "clink"
+version = "0.1.0"
+edition = "2024"
+description = "Always-on-top interactive overlay notifications and MCP server for AI agents"
+license = "MIT"
+repository = "https://github.com/nivek-sh/clink"
+
+[dependencies]
