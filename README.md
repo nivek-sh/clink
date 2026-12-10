@@ -1,39 +1,39 @@
 # clink
 
-> Notificaciones interactivas siempre visibles para cuando tu agente de IA te necesita.
+> Always-on-top interactive notifications for when your AI agent needs you.
 
-**clink** es un servidor [MCP](https://modelcontextprotocol.io) acompañado de una pequeña aplicación de escritorio. Cuando un agente de IA (Claude Code, T3 Code, o cualquier cliente compatible con MCP) necesita input del usuario, clink muestra una ventana flotante *por encima de todo* —incluso sobre juegos o videos en pantalla completa— para que puedas responder sin cambiar de contexto.
+**clink** is an [MCP](https://modelcontextprotocol.io) server paired with a small desktop app. When an AI agent (Claude Code, T3 Code, or any MCP-compatible client) needs input from you, clink shows a floating card *on top of everything* — even over fullscreen games or videos — so you can answer without switching context.
 
-Nació pensado para [T3 Code](https://github.com/pingdotgg/t3code), pero cualquier modelo o cliente MCP puede usarlo.
+It was originally designed for [T3 Code](https://github.com/pingdotgg/t3code), but any model or MCP client can use it.
 
-## El problema
+## The problem
 
-Dejas a una IA trabajando y te pones a jugar, ver un video o simplemente te distraes. La IA se detiene a preguntarte algo… y se queda esperando minutos (u horas) sin que te enteres. Una notificación sonora es fácil de ignorar o de perder; cambiar de ventana para responder interrumpe lo que estabas haciendo.
+You leave an AI agent working and start playing a game, watching a video, or simply get distracted. The agent stops to ask you something… and sits there waiting for minutes (or hours) without you noticing. Sound notifications are easy to miss or ignore, and switching windows to answer interrupts whatever you were doing.
 
-## La idea
+## The idea
 
-- **Preguntas al instante:** cuando el agente necesita una decisión, aparece una tarjeta en una esquina de la pantalla con:
-  - una pregunta con respuesta libre (input de texto),
-  - opciones a elegir (ej. `A`, `B`, `C`), y/o
-  - ambas: opciones más una respuesta personalizada.
-- **No se cierra sola:** la tarjeta permanece visible hasta que:
-  1. respondes vía texto,
-  2. seleccionas una opción, o
-  3. presionas **Ver**, que te lleva a la aplicación de origen (terminal, T3 Code, etc.) para responder *in situ*; en ese caso clink se cierra y la pregunta queda en la app original como siempre.
-- **Aviso de término:** el agente también puede notificar cuando terminó su trabajo.
-- **Todo lo dispara la IA** a través de las herramientas del MCP.
+- **Instant questions:** when the agent needs a decision, a card appears in a corner of the screen with:
+  - a free-form question (text input),
+  - options to choose from (e.g. `A`, `B`, `C`), and/or
+  - both: options plus a custom answer.
+- **It doesn't close on its own:** the card stays visible until you:
+  1. answer via text,
+  2. pick an option, or
+  3. press **View**, which takes you to the originating app (terminal, T3 Code, etc.) to answer *in place*; clink then closes and the question is shown in the original app as usual.
+- **Completion notice:** the agent can also notify you when it has finished its work.
+- **Everything is triggered by the AI** through the MCP tools.
 
-## Configuración humana (no modificable por la IA)
+## Human-only configuration (not modifiable by the AI)
 
-La configuración de clink pertenece al usuario y **no se expone vía MCP**:
+clink's configuration belongs to the user and is **not exposed via MCP**:
 
-- Posición de la notificación: arriba-derecha, arriba-izquierda, abajo-derecha o abajo-izquierda.
-- Activar/desactivar las notificaciones, aunque el MCP siga activo (en ese caso el agente cae al flujo normal de su aplicación).
+- Notification position: top-right, top-left, bottom-right, or bottom-left.
+- Enable/disable notifications, even while the MCP server stays active (in that case the agent falls back to its app's normal flow).
 
-## Estado
+## Status
 
-🚧 En diseño temprano. Aún no hay código funcional.
+🚧 Early design. No working code yet.
 
-## Licencia
+## License
 
 [MIT](LICENSE)
