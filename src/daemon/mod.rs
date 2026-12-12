@@ -106,8 +106,13 @@ pub fn run() -> Result<(), String> {
     use crate::platform::FullscreenState;
     use crate::platform::tray::{self, TrayEvent};
     use crate::platform::windows::{
-        SingleInstance, is_origin_focused, play_fallback_sound, query_fullscreen_state,
+        SingleInstance, is_origin_focused, launch_ui_access_copy, play_fallback_sound,
+        query_fullscreen_state,
     };
+
+    if launch_ui_access_copy() {
+        return Ok(());
+    }
 
     let pipe_name = default_pipe_name();
     let _instance = match SingleInstance::acquire(&instance_name(&pipe_name)) {

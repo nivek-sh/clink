@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
+use super::autostart;
 use super::windows::{open_text_file, to_wide};
 use crate::config::{Config, ConfigStore, Corner};
 
@@ -44,6 +45,7 @@ const CONFIG_POLL_INTERVAL_MS: u32 = 2_000;
 const CMD_TOGGLE_ENABLED: usize = 1;
 const CMD_OPEN_CONFIG: usize = 2;
 const CMD_QUIT: usize = 3;
+const CMD_TOGGLE_AUTOSTART: usize = 4;
 /// First of four consecutive ids, one per entry in [`Corner::ALL`].
 const CMD_CORNER_BASE: usize = 10;
 
@@ -251,6 +253,14 @@ impl TrayState {
                     self.show_error(hwnd, &format!("Could not open the config file.\n\n{err}"));
                 }
             }
+            CMD_TOGGLE_AUTOSTART => {
+                if let Err(err) = autostart::set_enabled(!autostart::is_enabled()) {
+                    self.show_error(
+                        hwnd,
+                        &format!("Could not change the startup setting.\n\n{err}"),
+                    );
+                }
+            }
             CMD_QUIT => (self.on_event)(TrayEvent::Quit),
             id => {
                 let corner = id
@@ -310,15 +320,11 @@ unsafe fn track_menu(hwnd: HWND, config: &Config) -> usize {
         );
 
         let menu = CreatePopupMenu();
-        let check = if config.enabled {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
+        let check = |checked| if checked { MF_CHECKED } else { MF_UNCHECKED };
         let enabled = to_wide("Enable notifications");
         AppendMenuW(
             menu,
-            MF_STRING | check,
+            MF_STRING | check(config.enabled),
             CMD_TOGGLE_ENABLED,
             enabled.as_ptr(),
         );
@@ -327,6 +333,12 @@ unsafe fn track_menu(hwnd: HWND, config: &Config) -> usize {
             MF_POPUP,
             corners as usize,
             to_wide("Position").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | check(autostart::is_enabled()),
+            CMD_TOGGLE_AUTOSTART,
+            to_wide("Start with Windows").as_ptr(),
         );
         AppendMenuW(
             menu,

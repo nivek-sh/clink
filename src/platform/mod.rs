@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+pub mod autostart;
+#[cfg(target_os = "windows")]
 pub mod tray;
 #[cfg(target_os = "windows")]
 pub mod windows;

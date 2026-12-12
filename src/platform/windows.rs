@@ -8,8 +8,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    POINT, RECT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, POINT, RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
@@ -25,7 +25,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{
-    QUERY_USER_NOTIFICATION_STATE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHQueryUserNotificationState, ShellExecuteExW,
     ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -377,6 +378,10 @@ impl SingleInstance {
             let handle = CreateMutexW(null(), 0, wide.as_ptr());
             let last_error = GetLastError();
             if handle.is_null() {
+                // Held by a copy running with different privileges, such as the UIAccess one.
+                if last_error == ERROR_ACCESS_DENIED {
+                    return Ok(None);
+                }
                 return Err(io::Error::from_raw_os_error(last_error as i32));
             }
             if last_error == ERROR_ALREADY_EXISTS {
@@ -432,6 +437,33 @@ pub fn spawn_detached(exe: &Path) -> io::Result<()> {
     // Leave the MCP host's job object, if it has one, so the process outlives the session. Jobs
     // that forbid breakaway reject the flag.
     create(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| create(DETACHED_PROCESS))
+}
+
+/// Copy of `clink.exe` whose manifest requests UIAccess, created by the installer on demand.
+pub const UI_ACCESS_EXE: &str = "clink-overlay.exe";
+
+/// Start the UIAccess copy installed next to this executable, if there is one.
+///
+/// Windows refuses to create UIAccess processes through `CreateProcess`, which is how MCP hosts
+/// and [`spawn_detached`] start programs, so `clink.exe` stays a regular executable and hands the
+/// daemon role over through the shell. Returns false when the caller has to run the daemon itself.
+pub fn launch_ui_access_copy() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let copy = exe.with_file_name(UI_ACCESS_EXE);
+    if copy == exe || !copy.is_file() {
+        return false;
+    }
+    let file = path_to_wide(&copy);
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpFile = file.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&mut info) != 0
+    }
 }
 
 /// Open a text file in the user's associated editor, falling back to Notepad.

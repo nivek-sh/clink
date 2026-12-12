@@ -25,6 +25,23 @@ You leave an AI agent working and start playing a game, watching a video, or sim
 - **Completion notice (`notify_done`):** notifies you when the agent finishes its work and auto-dismisses after a few seconds.
 - **Exclusive fullscreen fallback:** plays a notification sound when Windows reports an exclusive fullscreen DirectX session that bypasses the desktop compositor.
 
+## Installation
+
+```powershell
+git clone https://github.com/nivek-sh/clink
+cd clink
+cargo build --release
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+Then connect your AI client, for example Claude Code:
+
+```powershell
+claude mcp add --scope user clink -- "$env:LOCALAPPDATA\Programs\clink\clink.exe" mcp
+```
+
+See [docs/SETUP.md](docs/SETUP.md) for T3 Code, Codex, starting with Windows, and staying above the taskbar.
+
 ## Architecture
 
 clink ships as a single Windows executable (`clink.exe`) with two modes:
@@ -42,10 +59,11 @@ clink's configuration belongs strictly to the user and is **never exposed via MC
 - Notification corner: top-right, top-left, bottom-right, or bottom-left.
 - Auto-dismiss timeout for completion notices.
 - Exclusive-fullscreen fallback sound.
+- Starting with Windows (tray menu only).
 
 ## Status
 
-🚧 Early development — the MCP server, tray app and overlay cards work end to end. Not packaged for installation yet.
+🚧 Early development — the MCP server, tray app, overlay cards and installer work end to end. There are no prebuilt releases yet.
 
 ## License
 

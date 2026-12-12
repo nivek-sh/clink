@@ -89,6 +89,7 @@ Non-blocking notification that an agent has finished its task.
 ### Server Instructions for Models
 The MCP server advertises instructions telling the client model:
 - If `ask` returns `status: "deferred"`, `status: "disabled"`, or `status: "skipped"`, immediately fall back to the host's native user-input flow (e.g., `AskUserQuestion` in Claude Code or T3 Code's native prompt) without retrying `ask`.
+- If the client moves a pending `ask` to the background, wait for its result instead of guessing the answer or continuing with work that depends on it.
 
 ---
 
@@ -99,6 +100,7 @@ The MCP server advertises instructions telling the client model:
 - **Concurrency:** Multiple `clink.exe mcp` instances may connect simultaneously; each open `ask` request has a unique `request_id`.
 - **Origin Metadata:** On connect/request, `clink.exe mcp` sends the detected originating process ID (`origin_pid`), top-level window handle (`origin_hwnd`, if resolved), executable name, and working directory / project name.
 - **Cancellation:** If a `clink.exe mcp` process disconnects or its MCP client cancels the `ask` call (e.g., user aborted the agent turn), the pipe closes and the daemon automatically removes any pending card belonging to that connection.
+- **Keepalive:** While an `ask` is pending, `clink.exe mcp` sends MCP progress notifications to clients that request them, because some (such as Claude Code) abort tool calls that stay silent for too long.
 - **Daemon lifetime:** An auto-launched daemon is detached from the MCP session: it does not inherit its stdio pipes, leaves its job object when allowed, and keeps running after the session ends.
 - **Shutdown:** Quitting clink, or disabling notifications, answers every pending `ask` with `disabled` so waiting agents fall back to their native prompt.
 
@@ -128,7 +130,7 @@ When a card that has focus closes for any reason other than **View**, focus retu
 1. **No Focus Steal on Appear:** The `gpui` window obtains its Win32 `HWND` via `raw-window-handle`, sets `HWND_TOPMOST`, and shows using `SW_SHOWNOACTIVATE` / `SWP_NOACTIVATE` so borderless and DX11/DX12 Fullscreen-Optimized games are never minimized or interrupted. Clicking the card activates it normally for typing.
 2. **Focus-Aware Skip:** Before showing any card, the daemon compares `GetForegroundWindow()` against `origin_hwnd` / `origin_pid`. If the user is already focused on the originating app, the card is skipped immediately. The desktop shell (`explorer.exe`) is never treated as an origin, even when it is the parent process of a terminal.
 3. **Exclusive Fullscreen Fallback:** When `SHQueryUserNotificationState` reports `QUNS_RUNNING_D3D_FULL_SCREEN`, Windows bypasses the DWM compositor so no non-injected window can appear on top. clink plays a notification sound (if enabled) and keeps the `ask` card queued in the background so it is immediately visible if the user Alt+Tabs.
-4. **UIAccess Band (Phase 5):** Release builds optionally embed a manifest with `uiAccess="true"`, installed under `C:\Program Files\clink\` and signed with a local self-signed certificate so overlays sit legitimately above the taskbar and other topmost windows.
+4. **UIAccess Band (opt-in):** `install.ps1 -UiAccess` installs clink under `C:\Program Files\clink\` with a second file, `clink-overlay.exe`: a copy of `clink.exe` whose manifest says `uiAccess="true"`, signed with a certificate generated and trusted on that computer. Its overlays sit legitimately above the taskbar and other topmost windows. `clink.exe` itself cannot request UIAccess, because Windows refuses to start such programs through `CreateProcess`, which is what MCP hosts use. Instead, when `clink.exe` starts as the daemon and finds that copy next to it, it hands the role over through the shell, and runs the daemon itself if Windows rejects the copy.
 
 ---
 
@@ -148,6 +150,7 @@ Manual edits are picked up within a couple of seconds, without restarting clink.
 System tray menu actions (the icon turns gray while notifications are disabled):
 - Enable notifications (toggle)
 - Position submenu (`Top Right`, `Top Left`, `Bottom Right`, `Bottom Left`)
+- Start with Windows (toggle). Stored only in the current user's `Run` registry key, so it always matches what Task Manager shows.
 - Open config file
 - Quit clink
 
@@ -174,8 +177,12 @@ src/
 │   └── text_field.rs    # Text input: selection, clipboard, dead keys & IME
 └── platform/
     ├── mod.rs           # OS abstraction traits/stubs
+    ├── autostart.rs     # "Start with Windows" registry entry
     ├── tray.rs          # System tray icon & human-only settings menu
     └── windows.rs       # Win32 HWND topmost/no-activate, origin detection, focus & fullscreen checks
+
+assets/clink.ico         # Executable icon, embedded by build.rs
+scripts/install.ps1      # Per-user or UIAccess installation, update & removal
 ```
 
 ---

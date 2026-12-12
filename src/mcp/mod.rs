@@ -1,10 +1,12 @@
+use std::time::Duration;
+
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{
         router::tool::ToolRouter,
         wrapper::{Json, Parameters},
     },
-    model::{Implementation, ServerCapabilities, ServerConfig},
+    model::{Implementation, ProgressNotificationParam, ServerCapabilities, ServerConfig},
     service::RequestContext,
     tool, tool_handler, tool_router,
     transport::stdio,
@@ -19,14 +21,21 @@ use crate::protocol::{
     NotifyDoneResponse, OriginInfo, SkipReason,
 };
 
+/// How often a pending `ask` reports progress to clients that track it.
+///
+/// Clients such as Claude Code abort tool calls that stay silent for too long, and a question may
+/// well wait until the user finishes a match.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
 const SERVER_INSTRUCTIONS: &str = "\
 clink shows always-on-top interactive desktop cards when you need input from the user or want to announce task completion.
 
 Rules for using clink:
 1. Call `ask` when you need a user decision or free-text reply. The tool blocks until the user responds, clicks View, or closes the card.
 2. If `ask` returns `status: \"deferred\"`, `status: \"disabled\"`, or `status: \"skipped\"`, immediately fall back to your host application's native user-input tool (such as AskUserQuestion or your normal prompt) without retrying `ask` for that question.
-3. Call `notify_done` (non-blocking) when you finish a substantial task.
-4. clink's settings are human-only and cannot be inspected or modified via MCP.";
+3. If a pending `ask` is moved to the background, do not continue with work that depends on the answer, do not guess it, and do not ask again: wait for the result.
+4. Call `notify_done` (non-blocking) when you finish a substantial task.
+5. clink's settings are human-only and cannot be inspected or modified via MCP.";
 
 /// Input parameters for the `ask` MCP tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -150,6 +159,7 @@ pub struct ClinkMcpServer {
     pipe_name: String,
     origin: OriginInfo,
     auto_launch: bool,
+    keepalive_interval: Duration,
 }
 
 impl ClinkMcpServer {
@@ -159,6 +169,7 @@ impl ClinkMcpServer {
             pipe_name,
             origin,
             auto_launch,
+            keepalive_interval: KEEPALIVE_INTERVAL,
         }
     }
 
@@ -191,6 +202,22 @@ impl ClinkMcpServer {
             "clink IPC is currently implemented for Windows only",
             None,
         ))
+    }
+}
+
+/// Report progress periodically for as long as the returned future is polled.
+async fn keep_alive(context: &RequestContext<RoleServer>, interval: Duration) {
+    let Some(token) = context.meta.get_progress_token() else {
+        return std::future::pending().await;
+    };
+    let mut progress = 0.0;
+    loop {
+        tokio::time::sleep(interval).await;
+        progress += 1.0;
+        let update = ProgressNotificationParam::new(token.clone(), progress)
+            .with_message("Waiting for the user");
+        // A closed connection also cancels the request, which ends this loop.
+        let _ = context.peer.notify_progress(update).await;
     }
 }
 
@@ -230,6 +257,7 @@ impl ClinkMcpServer {
             () = context.ct.cancelled() => {
                 return Err(ErrorData::internal_error("ask was cancelled by the client", None));
             }
+            () = keep_alive(&context, self.keepalive_interval) => unreachable!("keep_alive never completes"),
         };
 
         match response {
@@ -359,5 +387,54 @@ mod tests {
         });
         assert_eq!(skipped.status, "skipped");
         assert_eq!(skipped.reason.as_deref(), Some("origin_focused"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_pending_ask_keeps_reporting_progress() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rmcp::ClientHandler;
+        use rmcp::model::CallToolRequestParams;
+        use rmcp::service::{NotificationContext, RoleClient};
+
+        #[derive(Clone, Default)]
+        struct ProgressCounter(Arc<AtomicUsize>);
+
+        impl ClientHandler for ProgressCounter {
+            async fn on_progress(
+                &self,
+                _params: ProgressNotificationParam,
+                _context: NotificationContext<RoleClient>,
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pipe = format!(r"\\.\pipe\clink-keepalive-{}", Uuid::new_v4());
+        let _daemon = crate::ipc::spawn_pipe_server(pipe.clone(), |_, _| async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            IpcResponse::Ask(AskResponse::Disabled)
+        })
+        .unwrap();
+        let mut server = ClinkMcpServer::new(pipe, OriginInfo::default(), false);
+        server.keepalive_interval = Duration::from_millis(50);
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move { server.serve(server_io).await.unwrap() });
+        let counter = ProgressCounter::default();
+        let client = counter.clone().serve(client_io).await.unwrap();
+        let _server = server.await.unwrap();
+
+        let arguments = serde_json::json!({ "question": "Still there?" });
+        client
+            .call_tool(
+                CallToolRequestParams::new("ask")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert!(counter.0.load(Ordering::SeqCst) >= 3);
     }
 }
