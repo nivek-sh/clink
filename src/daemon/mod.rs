@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::config::{ConfigStore, default_config_path};
+use crate::config::{Config, ConfigStore, default_config_path};
 use crate::ipc::{CancelSignal, default_pipe_name};
 use crate::protocol::{
     AskRequest, AskResponse, IpcRequest, IpcResponse, NotifyDoneRequest, NotifyDoneResponse,
@@ -18,10 +18,25 @@ use crate::ui::UiCommand;
 struct DaemonService {
     config: ConfigStore,
     ui: mpsc::UnboundedSender<UiCommand>,
+    desktop: Desktop,
+}
+
+/// Desktop queries and effects the service depends on, replaceable in tests.
+struct Desktop {
     is_origin_focused: fn(&OriginInfo) -> bool,
+    is_exclusive_fullscreen: fn() -> bool,
+    play_sound: Box<dyn Fn() + Send + Sync>,
 }
 
 impl DaemonService {
+    /// Nothing can be drawn over an exclusive-fullscreen game, so let the user know by sound that
+    /// a card is waiting.
+    fn alert_if_fullscreen(&self, config: &Config) {
+        if config.exclusive_fullscreen_sound && (self.desktop.is_exclusive_fullscreen)() {
+            (self.desktop.play_sound)();
+        }
+    }
+
     async fn handle(self: Arc<Self>, request: IpcRequest, cancel: CancelSignal) -> IpcResponse {
         match request {
             IpcRequest::Ping => IpcResponse::Pong {
@@ -33,10 +48,11 @@ impl DaemonService {
     }
 
     async fn ask(&self, request: AskRequest, mut cancel: CancelSignal) -> AskResponse {
-        if !self.config.current_fresh().enabled {
+        let config = self.config.current_fresh();
+        if !config.enabled {
             return AskResponse::Disabled;
         }
-        if (self.is_origin_focused)(&request.origin) {
+        if (self.desktop.is_origin_focused)(&request.origin) {
             return AskResponse::Skipped {
                 reason: SkipReason::OriginFocused,
             };
@@ -47,6 +63,8 @@ impl DaemonService {
         if self.ui.send(UiCommand::ShowAsk { request, reply }).is_err() {
             return AskResponse::Disabled;
         }
+
+        self.alert_if_fullscreen(&config);
 
         tokio::select! {
             // A dropped reply means the overlay is shutting down.
@@ -63,7 +81,7 @@ impl DaemonService {
         if !config.enabled {
             return NotifyDoneResponse::Disabled;
         }
-        if (self.is_origin_focused)(&request.origin) {
+        if (self.desktop.is_origin_focused)(&request.origin) {
             return NotifyDoneResponse::Skipped {
                 reason: SkipReason::OriginFocused,
             };
@@ -71,7 +89,10 @@ impl DaemonService {
 
         let timeout = Duration::from_secs(config.done_timeout_secs);
         match self.ui.send(UiCommand::ShowDone { request, timeout }) {
-            Ok(()) => NotifyDoneResponse::Shown,
+            Ok(()) => {
+                self.alert_if_fullscreen(&config);
+                NotifyDoneResponse::Shown
+            }
             Err(_) => NotifyDoneResponse::Disabled,
         }
     }
@@ -82,8 +103,11 @@ impl DaemonService {
 #[cfg(target_os = "windows")]
 pub fn run() -> Result<(), String> {
     use crate::ipc::spawn_pipe_server;
+    use crate::platform::FullscreenState;
     use crate::platform::tray::{self, TrayEvent};
-    use crate::platform::windows::{SingleInstance, is_origin_focused};
+    use crate::platform::windows::{
+        SingleInstance, is_origin_focused, play_fallback_sound, query_fullscreen_state,
+    };
 
     let pipe_name = default_pipe_name();
     let _instance = match SingleInstance::acquire(&instance_name(&pipe_name)) {
@@ -109,7 +133,13 @@ pub fn run() -> Result<(), String> {
     let service = Arc::new(DaemonService {
         config: config.clone(),
         ui: ui.clone(),
-        is_origin_focused,
+        desktop: Desktop {
+            is_origin_focused,
+            is_exclusive_fullscreen: || {
+                query_fullscreen_state() == FullscreenState::ExclusiveFullscreen
+            },
+            play_sound: Box::new(play_fallback_sound),
+        },
     });
     let server = {
         let _guard = runtime.enter();
@@ -150,8 +180,9 @@ fn instance_name(pipe_name: &str) -> String {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
-    use crate::config::Config;
     use crate::ipc::{PipeServerHandle, send_request, spawn_pipe_server};
     use crate::protocol::DeferReason;
 
@@ -169,6 +200,17 @@ mod tests {
     }
 
     fn start(config: Config, is_origin_focused: fn(&OriginInfo) -> bool) -> Harness {
+        start_on(
+            config,
+            Desktop {
+                is_origin_focused,
+                is_exclusive_fullscreen: || false,
+                play_sound: Box::new(|| panic!("unexpected sound")),
+            },
+        )
+    }
+
+    fn start_on(config: Config, desktop: Desktop) -> Harness {
         let id = uuid::Uuid::new_v4();
         let config_dir = std::env::temp_dir().join(format!("clink-daemon-test-{id}"));
         let path = config_dir.join("config.toml");
@@ -178,7 +220,7 @@ mod tests {
         let service = Arc::new(DaemonService {
             config: ConfigStore::open(path),
             ui,
-            is_origin_focused,
+            desktop,
         });
         let pipe = format!(r"\\.\pipe\clink-daemon-test-{id}");
         let server = spawn_pipe_server(pipe.clone(), move |request, cancel| {
@@ -273,6 +315,39 @@ mod tests {
         };
         reply.send(answer.clone()).unwrap();
         assert_eq!(pending.await.unwrap().unwrap(), IpcResponse::Ask(answer));
+    }
+
+    #[tokio::test]
+    async fn exclusive_fullscreen_plays_a_sound_unless_muted() {
+        for sound_enabled in [true, false] {
+            let config = Config {
+                exclusive_fullscreen_sound: sound_enabled,
+                ..Config::default()
+            };
+            let sounds = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&sounds);
+            let mut harness = start_on(
+                config,
+                Desktop {
+                    is_origin_focused: |_| false,
+                    is_exclusive_fullscreen: || true,
+                    play_sound: Box::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }),
+                },
+            );
+
+            assert_eq!(
+                send_request(&harness.pipe, &done(), false).await.unwrap(),
+                IpcResponse::NotifyDone(NotifyDoneResponse::Shown)
+            );
+            // The card is still queued so it is there when the user leaves the game.
+            assert!(matches!(
+                harness.commands.try_recv(),
+                Ok(UiCommand::ShowDone { .. })
+            ));
+            assert_eq!(sounds.load(Ordering::SeqCst), usize::from(sound_enabled));
+        }
     }
 
     #[tokio::test]

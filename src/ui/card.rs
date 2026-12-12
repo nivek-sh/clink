@@ -1,12 +1,14 @@
 //! A single overlay card: either a question (`ask`) or a completion notice (`notify_done`).
 
 use gpui::{
-    App, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px, rgb, rgba,
+    AppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
+    px, rgb, rgba, size,
 };
 
-use super::{CardOutcome, finish_card};
+use super::text_field::{TextField, TextFieldEvent};
+use super::{CardOutcome, finish_card, report_height};
 use crate::protocol::{AskOption, AskRequest, NotifyDoneRequest, OriginInfo};
 
 /// What a card displays.
@@ -29,66 +31,35 @@ impl CardContent {
             Self::Done(request) => &request.origin,
         }
     }
-
-    /// Approximate logical height of the rendered card, from its text length.
-    pub(super) fn estimated_height(&self) -> f32 {
-        const CHROME: f32 = 104.0;
-        const TEXT_LINE: f32 = 22.0;
-        const SMALL_LINE: f32 = 19.0;
-        const OPTION_PADDING: f32 = 20.0;
-        const INPUT: f32 = 42.0;
-
-        let body = match self {
-            Self::Ask(request) => {
-                let context = request
-                    .context
-                    .as_deref()
-                    .map_or(0.0, |text| wrapped_lines(text, 54) * SMALL_LINE + 8.0);
-                let options: f32 = request
-                    .options
-                    .iter()
-                    .map(|option| {
-                        let label = wrapped_lines(&option.label, 46);
-                        let description = option
-                            .description
-                            .as_deref()
-                            .map_or(0.0, |text| wrapped_lines(text, 46));
-                        (label + description) * SMALL_LINE + OPTION_PADDING
-                    })
-                    .sum();
-                let input = if request.shows_text_input() {
-                    INPUT
-                } else {
-                    0.0
-                };
-                wrapped_lines(&request.question, 46) * TEXT_LINE + context + options + input
-            }
-            Self::Done(request) => wrapped_lines(&request.summary, 46) * TEXT_LINE,
-        };
-        CHROME + body
-    }
-}
-
-/// Number of lines `text` takes when wrapped at roughly `columns` characters.
-fn wrapped_lines(text: &str, columns: usize) -> f32 {
-    text.lines()
-        .map(|line| line.chars().count().div_ceil(columns).max(1))
-        .sum::<usize>()
-        .max(1) as f32
 }
 
 pub(super) struct CardView {
     content: CardContent,
     focus_handle: FocusHandle,
-    input_text: String,
+    /// Present when the question accepts a free-text answer.
+    input: Option<Entity<TextField>>,
+    body_scroll: ScrollHandle,
+    /// Cards that do not fit on screen, announced by the last visible one.
+    waiting: usize,
 }
 
 impl CardView {
     pub(super) fn new(content: CardContent, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
+        let input = match &content {
+            CardContent::Ask(request) if request.shows_text_input() => {
+                let input = cx.new(TextField::new);
+                cx.subscribe(&input, Self::handle_input_event).detach();
+                Some(input)
+            }
+            _ => None,
+        };
         // Focus within the window only: typing works as soon as the user clicks the card, but the
         // window itself is never activated here.
-        focus_handle.focus(window, cx);
+        let focus_handle = cx.focus_handle();
+        match &input {
+            Some(input) => input.focus_handle(cx).focus(window, cx),
+            None => focus_handle.focus(window, cx),
+        }
 
         // Alt+F4 and friends must resolve the request instead of leaving the agent waiting.
         let id = content.request_id().to_string();
@@ -100,7 +71,16 @@ impl CardView {
         Self {
             content,
             focus_handle,
-            input_text: String::new(),
+            input,
+            body_scroll: ScrollHandle::new(),
+            waiting: 0,
+        }
+    }
+
+    pub(super) fn set_waiting(&mut self, waiting: usize, cx: &mut Context<Self>) {
+        if self.waiting != waiting {
+            self.waiting = waiting;
+            cx.notify();
         }
     }
 
@@ -108,44 +88,35 @@ impl CardView {
         finish_card(self.content.request_id(), outcome, cx);
     }
 
-    fn accepts_text(&self) -> bool {
-        matches!(&self.content, CardContent::Ask(request) if request.shows_text_input())
+    fn submit_text(&self, cx: &mut Context<Self>) {
+        let Some(input) = &self.input else {
+            return;
+        };
+        let text = input.read(cx).text().trim().to_string();
+        if !text.is_empty() {
+            self.finish(CardOutcome::Text(text), cx);
+        }
     }
 
-    fn submit_text(&self, cx: &mut Context<Self>) {
-        let text = self.input_text.trim();
-        if !text.is_empty() {
-            self.finish(CardOutcome::Text(text.to_string()), cx);
+    fn handle_input_event(
+        &mut self,
+        _: Entity<TextField>,
+        event: &TextFieldEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TextFieldEvent::Submitted => self.submit_text(cx),
+            TextFieldEvent::Changed => {
+                // The input is the last thing in the body; keep it in view while it grows.
+                self.body_scroll.scroll_to_bottom();
+                cx.notify();
+            }
         }
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        if keystroke.key == "escape" {
+        if event.keystroke.key == "escape" {
             self.finish(CardOutcome::Dismissed, cx);
-            return;
-        }
-        if !self.accepts_text() {
-            return;
-        }
-        match keystroke.key.as_str() {
-            "enter" => self.submit_text(cx),
-            "backspace" => {
-                self.input_text.pop();
-                cx.notify();
-            }
-            _ => {
-                // AltGr arrives as Ctrl+Alt together with the character it produces (e.g. `@`).
-                let modifiers = keystroke.modifiers;
-                let shortcut = modifiers.platform || modifiers.control != modifiers.alt;
-                if let Some(text) = &keystroke.key_char
-                    && !shortcut
-                    && !text.chars().any(char::is_control)
-                {
-                    self.input_text.push_str(text);
-                    cx.notify();
-                }
-            }
         }
     }
 
@@ -156,14 +127,29 @@ impl CardView {
             (Some(name), None) | (None, Some(name)) => name.clone(),
             (None, None) => "AI agent".to_string(),
         };
+        let done = matches!(self.content, CardContent::Done(_));
 
         div()
             .flex()
             .items_center()
-            .justify_between()
+            .flex_none()
             .gap_2()
+            .when(done, |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgba(0x34D3992A))
+                        .text_xs()
+                        .text_color(rgb(0x6EE7B7))
+                        .child("✓ Done"),
+                )
+            })
             .child(
                 div()
+                    .min_w_0()
                     .px_2()
                     .py_0p5()
                     .rounded_md()
@@ -173,6 +159,16 @@ impl CardView {
                     .truncate()
                     .child(SharedString::from(badge)),
             )
+            .child(div().flex_1())
+            .when(self.waiting > 0, |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(0x9AA3B2))
+                        .child(SharedString::from(format!("+{} more", self.waiting))),
+                )
+            })
             .child(
                 div()
                     .id("close")
@@ -189,7 +185,7 @@ impl CardView {
             )
     }
 
-    fn render_body(&self, active: bool, cx: &mut Context<Self>) -> Div {
+    fn render_body(&self, cx: &mut Context<Self>) -> Div {
         let body = div().flex().flex_col().gap_2();
         match &self.content {
             CardContent::Done(request) => body.child(
@@ -218,9 +214,7 @@ impl CardView {
                         .enumerate()
                         .map(|(index, option)| Self::render_option(index, option, cx)),
                 )
-                .when(request.shows_text_input(), |body| {
-                    body.child(self.render_input(active, cx))
-                }),
+                .children(self.input.clone()),
         }
     }
 
@@ -270,40 +264,14 @@ impl CardView {
             )
     }
 
-    fn render_input(&self, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (text, color) = if self.input_text.is_empty() {
-            ("Click here and type a reply...".to_string(), 0x6E7787)
-        } else {
-            (format!("{}|", self.input_text), 0xFFFFFF)
-        };
-        div()
-            .id("input")
-            .cursor_text()
-            .w_full()
-            .min_h(px(34.0))
-            .px_2p5()
-            .py_1p5()
-            .rounded_lg()
-            .bg(rgba(0x0C0E13CC))
-            .border_1()
-            .border_color(if active {
-                rgba(0x5B9BFFCC)
-            } else {
-                rgba(0xFFFFFF1F)
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)),
-            )
-            .text_xs()
-            .text_color(rgb(color))
-            .child(SharedString::from(text))
-    }
-
     fn render_footer(&self, cx: &mut Context<Self>) -> Div {
-        let can_send = !self.input_text.trim().is_empty();
+        let can_send = self
+            .input
+            .as_ref()
+            .map(|input| !input.read(cx).text().trim().is_empty());
         div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
             .child(
@@ -322,7 +290,7 @@ impl CardView {
                     .on_click(cx.listener(|this, _, _, cx| this.finish(CardOutcome::View, cx)))
                     .child("View"),
             )
-            .when(self.accepts_text(), |footer| {
+            .when_some(can_send, |footer, can_send| {
                 footer.child(
                     div()
                         .id("send")
@@ -348,12 +316,6 @@ impl CardView {
     }
 }
 
-impl Focusable for CardView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
 impl Render for CardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = window.is_window_active();
@@ -361,10 +323,10 @@ impl Render for CardView {
             .id("clink-card")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .justify_between()
             .gap_2()
             .p_4()
             .rounded_xl()
@@ -377,42 +339,53 @@ impl Render for CardView {
             })
             .text_color(rgb(0xF3F5F8))
             .child(self.render_header(cx))
-            .child(self.render_body(active, cx))
+            .child(
+                div()
+                    .id("body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
+                    .child(self.render_body(cx)),
+            )
             .child(self.render_footer(cx))
+            .child(self.render_measurement())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl CardView {
+    /// Invisible layer that reports the height the card needs to show its whole body, and draws a
+    /// scroll indicator while it has less than that.
+    fn render_measurement(&self) -> impl IntoElement + use<> {
+        let id = self.content.request_id().to_string();
+        let scroll = self.body_scroll.clone();
+        canvas(
+            |_, _, _| {},
+            move |card, (), window, cx| {
+                let Some(content) = scroll.bounds_for_item(0) else {
+                    return;
+                };
+                let content_height = content.size.height;
+                let body = scroll.bounds();
+                let chrome = window.viewport_size().height - body.size.height;
+                report_height(&id, (chrome + content_height).into(), cx);
 
-    #[test]
-    fn height_grows_with_content() {
-        let ask = |question: &str, options: usize| {
-            CardContent::Ask(AskRequest {
-                request_id: "1".into(),
-                question: question.into(),
-                options: (0..options)
-                    .map(|index| AskOption {
-                        id: index.to_string(),
-                        label: "Option".into(),
-                        description: None,
-                    })
-                    .collect(),
-                allow_free_text: false,
-                context: None,
-                origin: OriginInfo::default(),
-            })
-            .estimated_height()
-        };
-        assert!(ask("Short?", 3) > ask("Short?", 2));
-        assert!(ask(&"long ".repeat(40), 2) > ask("Short?", 2));
-    }
-
-    #[test]
-    fn wrapping_counts_explicit_and_soft_breaks() {
-        assert_eq!(wrapped_lines("", 10), 1.0);
-        assert_eq!(wrapped_lines("0123456789", 10), 1.0);
-        assert_eq!(wrapped_lines("0123456789a\nb", 10), 3.0);
+                let overflow = scroll.max_offset().y;
+                if overflow > px(1.0) {
+                    let thumb_height = body.size.height * (body.size.height / content_height);
+                    let progress = -scroll.offset().y / overflow;
+                    let top = body.top() + (body.size.height - thumb_height) * progress;
+                    let thumb = Bounds::new(
+                        point(card.right() - px(8.0), top),
+                        size(px(4.0), thumb_height),
+                    );
+                    window.paint_quad(fill(thumb, rgba(0xFFFFFF40)).corner_radii(px(2.0)));
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 }

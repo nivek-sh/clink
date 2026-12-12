@@ -5,6 +5,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
@@ -21,18 +22,20 @@ use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CREATE_BREAKAWAY_FROM_JOB, CreateMutexW, CreateProcessW, DETACHED_PROCESS,
     GetCurrentProcessId, GetCurrentThreadId, PROCESS_INFORMATION, STARTUPINFOW,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{
     QUERY_USER_NOTIFICATION_STATE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClientRect, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
-    MB_ICONINFORMATION, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EVENT_SYSTEM_FOREGROUND, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, MB_ICONINFORMATION, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
 };
 
 use super::FullscreenState;
@@ -141,11 +144,61 @@ pub fn query_fullscreen_state() -> FullscreenState {
 
 /// Bring the originating application window to the foreground, restoring it if minimized.
 pub fn focus_origin_window(origin: &OriginInfo) -> bool {
-    let target_hwnd = resolve_live_hwnd(origin);
-    let Some(hwnd_int) = target_hwnd else {
-        return false;
-    };
-    let hwnd = hwnd_int as HWND;
+    resolve_live_hwnd(origin).is_some_and(focus_window)
+}
+
+/// Last window of another process that was in the foreground.
+static PREVIOUS_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+
+/// Remember which app the user is working in, for [`return_focus_from`].
+///
+/// Must be called from a thread that pumps messages, and stays active until the process exits.
+pub fn track_foreground_window() {
+    unsafe extern "system" fn on_foreground_change(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        if !hwnd.is_null() {
+            PREVIOUS_FOREGROUND.store(hwnd as isize, Ordering::Relaxed);
+        }
+    }
+
+    unsafe {
+        PREVIOUS_FOREGROUND.store(GetForegroundWindow() as isize, Ordering::Relaxed);
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground_change),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+    }
+}
+
+/// If our window `hwnd` has focus, give it back to the app the user was in before.
+pub fn return_focus_from(hwnd: isize) {
+    let previous = PREVIOUS_FOREGROUND.load(Ordering::Relaxed);
+    let raw = previous as HWND;
+    unsafe {
+        if GetForegroundWindow() as isize == hwnd
+            // A window the user minimized in the meantime must stay that way.
+            && IsWindowVisible(raw) != 0
+            && IsIconic(raw) == 0
+        {
+            focus_window(previous);
+        }
+    }
+}
+
+fn focus_window(hwnd: isize) -> bool {
+    let hwnd = hwnd as HWND;
 
     unsafe {
         if IsIconic(hwnd) != 0 {
@@ -271,33 +324,43 @@ pub fn window_scale(hwnd: isize) -> f32 {
     }
 }
 
-/// Visible size of an overlay window in physical pixels, without its invisible native frame.
-pub fn overlay_client_size(hwnd: isize) -> (i32, i32) {
-    unsafe {
-        let mut client: RECT = zeroed();
-        GetClientRect(hwnd as HWND, &mut client);
-        (client.right, client.bottom)
-    }
-}
-
-/// Move an overlay window so its visible area starts at `(x, y)` in physical pixels, keeping it
-/// topmost and never activating it.
-pub fn place_overlay_window(hwnd: isize, x: i32, y: i32) {
+/// Show an overlay window with its visible area at `position` and `size`, in physical pixels,
+/// keeping it topmost and never activating it.
+pub fn place_overlay_window(hwnd: isize, position: (i32, i32), size: (i32, i32)) {
     let raw = hwnd as HWND;
     unsafe {
+        // The native frame is invisible but still counts towards the window's outer size.
         let mut window: RECT = zeroed();
         GetWindowRect(raw, &mut window);
+        let mut client: RECT = zeroed();
+        GetClientRect(raw, &mut client);
         let mut client_origin = POINT { x: 0, y: 0 };
         ClientToScreen(raw, &mut client_origin);
         SetWindowPos(
             raw,
             HWND_TOPMOST,
-            x - (client_origin.x - window.left),
-            y - (client_origin.y - window.top),
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            position.0 - (client_origin.x - window.left),
+            position.1 - (client_origin.y - window.top),
+            size.0 + (window.right - window.left) - client.right,
+            size.1 + (window.bottom - window.top) - client.bottom,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Hide an overlay window without closing it.
+pub fn hide_overlay_window(hwnd: isize) {
+    unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+}
+
+/// Handle of the window currently under the mouse pointer, or 0.
+pub fn window_under_pointer() -> isize {
+    unsafe {
+        let mut pointer = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pointer) == 0 {
+            return 0;
+        }
+        WindowFromPoint(pointer) as isize
     }
 }
 

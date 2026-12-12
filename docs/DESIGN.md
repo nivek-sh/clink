@@ -111,14 +111,18 @@ The MCP server advertises instructions telling the client model:
 | User Action | Result Sent to AI | Screen Behavior |
 |---|---|---|
 | Click an option button | `answered` with `selected_option` immediately on click | Card closes |
-| Type text + press `Enter` or **Send** | `answered` with `text` | Card closes |
-| **Close (✕)** | `deferred` (`reason: "dismissed"`) | Card closes; user stays in current app/game |
+| Type text + press `Enter` or **Send** (`Shift+Enter` adds a line) | `answered` with `text` | Card closes |
+| **Close (✕)** or `Esc` | `deferred` (`reason: "dismissed"`) | Card closes; user stays in current app/game |
 | **View** | `deferred` (`reason: "view"`) | Card closes; originating app window is restored and brought to foreground |
+
+When a card that has focus closes for any reason other than **View**, focus returns to the app the user was in before clicking it (unless that window has been minimized since).
 
 ### Stacking & Layout
 - Multiple concurrent questions stack vertically in the user-configured screen corner (`top-right`, `top-left`, `bottom-right`, `bottom-left`), each showing its origin badge.
-- Completion notices (`notify_done`) appear in the same stack and auto-dismiss after the configured timeout (pausing countdown while hovered).
-- When no cards are active, the overlay window hides completely so it consumes zero clickable screen space.
+- Every card is its own window, sized to its measured content and shown only once that size is known. A card taller than the screen scrolls.
+- Cards that do not fit on screen wait hidden, oldest first, and the last visible card shows how many are waiting (`+N more`).
+- Completion notices (`notify_done`) appear in the same stack and auto-dismiss after the configured timeout. The countdown starts when the notice becomes visible and pauses while the pointer is over any card, so the stack never moves under the user's cursor.
+- When no cards are active there are no overlay windows, so clink consumes zero clickable screen space.
 
 ### Focus & Fullscreen Strategy (Layered)
 1. **No Focus Steal on Appear:** The `gpui` window obtains its Win32 `HWND` via `raw-window-handle`, sets `HWND_TOPMOST`, and shows using `SW_SHOWNOACTIVATE` / `SWP_NOACTIVATE` so borderless and DX11/DX12 Fullscreen-Optimized games are never minimized or interrupted. Clicking the card activates it normally for typing.
@@ -166,7 +170,8 @@ src/
 │   └── mod.rs           # Named Pipe client/server & daemon auto-launch
 ├── ui/
 │   ├── mod.rs           # `gpui` overlay host: card windows & stacking
-│   └── card.rs          # Card rendering & input handling
+│   ├── card.rs          # Card rendering & measurement
+│   └── text_field.rs    # Text input: selection, clipboard, dead keys & IME
 └── platform/
     ├── mod.rs           # OS abstraction traits/stubs
     ├── tray.rs          # System tray icon & human-only settings menu
