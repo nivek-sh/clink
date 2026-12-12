@@ -1,10 +1,11 @@
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{
         router::tool::ToolRouter,
         wrapper::{Json, Parameters},
     },
     model::{Implementation, ServerCapabilities, ServerConfig},
+    service::RequestContext,
     tool, tool_handler, tool_router,
     transport::stdio,
 };
@@ -202,15 +203,17 @@ impl ClinkMcpServer {
     async fn ask(
         &self,
         Parameters(input): Parameters<AskInput>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<AskToolOutput>, ErrorData> {
         let question = input.question.trim();
         if question.is_empty() {
-            return Err(ErrorData::invalid_params("question must not be empty", None));
+            return Err(ErrorData::invalid_params(
+                "question must not be empty",
+                None,
+            ));
         }
 
-        let allow_free_text = input
-            .allow_free_text
-            .unwrap_or_else(|| input.options.is_empty());
+        let allow_free_text = input.allow_free_text.unwrap_or(input.options.is_empty());
 
         let request = IpcRequest::Ask(AskRequest {
             request_id: Uuid::new_v4().to_string(),
@@ -221,7 +224,15 @@ impl ClinkMcpServer {
             origin: self.origin_with_override(input.source_label),
         });
 
-        match self.send_ipc(request).await? {
+        // Dropping the IPC future on cancellation closes the pipe, which removes the card.
+        let response = tokio::select! {
+            response = self.send_ipc(request) => response?,
+            () = context.ct.cancelled() => {
+                return Err(ErrorData::internal_error("ask was cancelled by the client", None));
+            }
+        };
+
+        match response {
             IpcResponse::Ask(resp) => Ok(Json(resp.into())),
             IpcResponse::Error { message } => Err(ErrorData::internal_error(message, None)),
             other => Err(ErrorData::internal_error(
@@ -335,7 +346,10 @@ mod tests {
 
     #[test]
     fn notify_done_tool_output_maps_all_variants() {
-        assert_eq!(NotifyDoneToolOutput::from(NotifyDoneResponse::Shown).status, "shown");
+        assert_eq!(
+            NotifyDoneToolOutput::from(NotifyDoneResponse::Shown).status,
+            "shown"
+        );
         assert_eq!(
             NotifyDoneToolOutput::from(NotifyDoneResponse::Disabled).status,
             "disabled"

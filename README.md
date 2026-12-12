@@ -36,7 +36,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, MCP tool contrac
 
 ## Human-only configuration (not modifiable by the AI)
 
-clink's configuration belongs strictly to the user and is **never exposed via MCP**:
+clink's configuration belongs strictly to the user and is **never exposed via MCP**. Change it from the system tray menu or by editing `%APPDATA%\clink\config.toml`:
 
 - Enable/disable notifications, even while the MCP server stays active (the agent falls back to its app's normal flow).
 - Notification corner: top-right, top-left, bottom-right, or bottom-left.
@@ -45,7 +45,7 @@ clink's configuration belongs strictly to the user and is **never exposed via MC
 
 ## Status
 
-🚧 Early development — architecture documented and Rust crate scaffolded.
+🚧 Early development — the MCP server, tray app and overlay cards work end to end. Not packaged for installation yet.
 
 ## License
 

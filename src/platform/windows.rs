@@ -1,30 +1,38 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStringExt;
-use std::ptr::null_mut;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    AttachThreadInput, CREATE_BREAKAWAY_FROM_JOB, CreateMutexW, CreateProcessW, DETACHED_PROCESS,
+    GetCurrentProcessId, GetCurrentThreadId, PROCESS_INFORMATION, STARTUPINFOW,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{
-    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHQueryUserNotificationState,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClientRect, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
-    MB_ICONINFORMATION, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    MB_ICONINFORMATION, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use super::FullscreenState;
@@ -32,7 +40,8 @@ use crate::config::Corner;
 use crate::protocol::OriginInfo;
 
 const MAX_ANCESTOR_DEPTH: usize = 24;
-const DEFAULT_MARGIN_PX: i32 = 16;
+/// Processes that host everything the user launches; they are never the agent's own app.
+const SHELL_PROCESSES: [&str; 1] = ["explorer"];
 
 #[derive(Debug, Clone)]
 struct VisibleWindow {
@@ -58,6 +67,14 @@ pub fn detect_origin() -> OriginInfo {
         // Skip our own process; we want the host application that spawned us.
         if *pid == current_pid {
             continue;
+        }
+        // Reaching the desktop shell means no ancestor owns a window (e.g. a terminal hosted by
+        // another process); matching it would treat every Explorer window as the origin.
+        if process_map
+            .get(pid)
+            .is_some_and(|(_, exe)| is_shell_process(exe))
+        {
+            break;
         }
         if let Some(win) = best_window_for_pid(*pid, &visible_windows) {
             let app_name = process_map
@@ -96,10 +113,8 @@ pub fn is_origin_focused(origin: &OriginInfo) -> bool {
         return false;
     }
 
-    if let Some(origin_hwnd) = origin.hwnd {
-        if fg as isize == origin_hwnd {
-            return true;
-        }
+    if origin.hwnd == Some(fg as isize) {
+        return true;
     }
 
     if let Some(origin_pid) = origin.pid {
@@ -151,7 +166,8 @@ pub fn focus_origin_window(origin: &OriginInfo) -> bool {
             0
         };
         let cur_tid = GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
 
         BringWindowToTop(hwnd);
         let focused = SetForegroundWindow(hwnd) != 0;
@@ -191,40 +207,35 @@ pub fn primary_work_area() -> RECT {
 }
 
 /// Compute top-left `(x, y)` coordinates in physical pixels to anchor a rectangle
-/// inside `work_area` at the chosen screen corner.
+/// inside `work_area` at the chosen screen corner, `stack_offset` pixels away from the
+/// corner's horizontal edge so several cards can be stacked.
 pub fn compute_corner_position(
     work_area: RECT,
     corner: Corner,
     width: i32,
     height: i32,
     margin: i32,
+    stack_offset: i32,
 ) -> (i32, i32) {
     let x = match corner {
         Corner::TopRight | Corner::BottomRight => work_area.right - width - margin,
         Corner::TopLeft | Corner::BottomLeft => work_area.left + margin,
     };
     let y = match corner {
-        Corner::TopRight | Corner::TopLeft => work_area.top + margin,
-        Corner::BottomRight | Corner::BottomLeft => work_area.bottom - height - margin,
+        Corner::TopRight | Corner::TopLeft => work_area.top + margin + stack_offset,
+        Corner::BottomRight | Corner::BottomLeft => {
+            work_area.bottom - height - margin - stack_offset
+        }
     };
     (x.max(work_area.left), y.max(work_area.top))
 }
 
-/// Configure a native Win32 window handle as a topmost tool overlay that appears
-/// at the chosen corner without stealing focus from the active application.
-pub fn configure_overlay_window(
-    hwnd: isize,
-    corner: Corner,
-    width: i32,
-    height: i32,
-) -> Result<(), String> {
+/// Turn a native window into a topmost tool overlay (no taskbar button) without activating it.
+pub fn configure_overlay_window(hwnd: isize) -> Result<(), String> {
     let raw = hwnd as HWND;
     if raw.is_null() {
         return Err("null HWND".to_string());
     }
-
-    let work_area = primary_work_area();
-    let (x, y) = compute_corner_position(work_area, corner, width, height, DEFAULT_MARGIN_PX);
 
     unsafe {
         let ex_style = GetWindowLongPtrW(raw, GWL_EXSTYLE);
@@ -235,55 +246,171 @@ pub fn configure_overlay_window(
         let ok = SetWindowPos(
             raw,
             HWND_TOPMOST,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
         if ok == 0 {
-            return Err("SetWindowPos failed for overlay window".to_string());
+            return Err(format!(
+                "SetWindowPos failed for overlay window: {}",
+                io::Error::last_os_error()
+            ));
         }
     }
 
     Ok(())
 }
 
-/// Re-assert topmost z-order without stealing focus or moving/resizing the window.
-pub fn ensure_topmost_no_activate(hwnd: isize) {
-    let raw = hwnd as HWND;
-    if raw.is_null() {
-        return;
+/// Scale factor (1.0 = 96 DPI) of the monitor currently hosting `hwnd`.
+pub fn window_scale(hwnd: isize) -> f32 {
+    match unsafe { GetDpiForWindow(hwnd as HWND) } {
+        0 => 1.0,
+        dpi => dpi as f32 / 96.0,
     }
+}
+
+/// Visible size of an overlay window in physical pixels, without its invisible native frame.
+pub fn overlay_client_size(hwnd: isize) -> (i32, i32) {
     unsafe {
+        let mut client: RECT = zeroed();
+        GetClientRect(hwnd as HWND, &mut client);
+        (client.right, client.bottom)
+    }
+}
+
+/// Move an overlay window so its visible area starts at `(x, y)` in physical pixels, keeping it
+/// topmost and never activating it.
+pub fn place_overlay_window(hwnd: isize, x: i32, y: i32) {
+    let raw = hwnd as HWND;
+    unsafe {
+        let mut window: RECT = zeroed();
+        GetWindowRect(raw, &mut window);
+        let mut client_origin = POINT { x: 0, y: 0 };
+        ClientToScreen(raw, &mut client_origin);
         SetWindowPos(
             raw,
             HWND_TOPMOST,
+            x - (client_origin.x - window.left),
+            y - (client_origin.y - window.top),
             0,
             0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
 
-/// Show or hide the overlay window without stealing focus when showing.
-pub fn set_overlay_visible(hwnd: isize, visible: bool) {
-    let raw = hwnd as HWND;
-    if raw.is_null() {
-        return;
-    }
-    unsafe {
-        ShowWindow(raw, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+/// Named mutex proving this process is the only daemon for a given pipe. Released on drop.
+pub struct SingleInstance {
+    handle: HANDLE,
+}
+
+impl SingleInstance {
+    /// Returns `Ok(None)` when another process already holds the instance called `name`.
+    pub fn acquire(name: &str) -> io::Result<Option<Self>> {
+        let wide = to_wide(name);
+        unsafe {
+            let handle = CreateMutexW(null(), 0, wide.as_ptr());
+            let last_error = GetLastError();
+            if handle.is_null() {
+                return Err(io::Error::from_raw_os_error(last_error as i32));
+            }
+            if last_error == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
     }
 }
 
-fn resolve_live_hwnd(origin: &OriginInfo) -> Option<isize> {
-    if let Some(hwnd) = origin.hwnd {
-        if unsafe { IsWindow(hwnd as HWND) } != 0 {
-            return Some(hwnd);
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Start `exe` without arguments as a background process independent from this one.
+///
+/// Uses `CreateProcessW` directly because `std::process::Command` always lets the child inherit
+/// handles. `clink mcp` receives its stdio pipes as inheritable handles, and a resident child
+/// holding them would keep the MCP host waiting for EOF forever.
+pub fn spawn_detached(exe: &Path) -> io::Result<()> {
+    let application = path_to_wide(exe);
+    let mut command_line = to_wide(&format!("\"{}\"", exe.display()));
+    // Never pin the agent's project directory for the new process's whole lifetime.
+    let directory = exe.parent().map(path_to_wide);
+
+    let mut create = |flags: u32| unsafe {
+        let mut startup: STARTUPINFOW = zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut process: PROCESS_INFORMATION = zeroed();
+        let created = CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            flags,
+            null(),
+            directory.as_ref().map_or(null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut process,
+        );
+        if created == 0 {
+            return Err(io::Error::last_os_error());
         }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        Ok(())
+    };
+
+    // Leave the MCP host's job object, if it has one, so the process outlives the session. Jobs
+    // that forbid breakaway reject the flag.
+    create(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| create(DETACHED_PROCESS))
+}
+
+/// Open a text file in the user's associated editor, falling back to Notepad.
+pub fn open_text_file(path: &Path) -> io::Result<()> {
+    // ShellExecuteW reports success with any value greater than 32.
+    const SHELL_EXECUTE_SUCCESS: isize = 32;
+
+    let verb = to_wide("open");
+    let file = path_to_wide(path);
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > SHELL_EXECUTE_SUCCESS {
+        return Ok(());
+    }
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Encode a string as null-terminated UTF-16 for Win32 calls.
+pub(crate) fn to_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn path_to_wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn resolve_live_hwnd(origin: &OriginInfo) -> Option<isize> {
+    if let Some(hwnd) = origin.hwnd
+        && unsafe { IsWindow(hwnd as HWND) } != 0
+    {
+        return Some(hwnd);
     }
     let pid = origin.pid?;
     let windows = enumerate_top_level_windows();
@@ -388,7 +515,10 @@ fn enumerate_top_level_windows() -> Vec<VisibleWindow> {
     }
 
     unsafe {
-        EnumWindows(Some(enum_proc), (&mut windows as *mut Vec<VisibleWindow>) as LPARAM);
+        EnumWindows(
+            Some(enum_proc),
+            (&mut windows as *mut Vec<VisibleWindow>) as LPARAM,
+        );
     }
 
     windows
@@ -415,6 +545,12 @@ fn clean_exe_name(exe: &str) -> String {
         .to_string()
 }
 
+fn is_shell_process(exe: &str) -> bool {
+    SHELL_PROCESSES
+        .iter()
+        .any(|shell| clean_exe_name(exe).eq_ignore_ascii_case(shell))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,19 +564,19 @@ mod tests {
             bottom: 1040,
         };
         assert_eq!(
-            compute_corner_position(area, Corner::TopRight, 380, 220, 16),
+            compute_corner_position(area, Corner::TopRight, 380, 220, 16, 0),
             (1524, 16)
         );
         assert_eq!(
-            compute_corner_position(area, Corner::TopLeft, 380, 220, 16),
+            compute_corner_position(area, Corner::TopLeft, 380, 220, 16, 0),
             (16, 16)
         );
         assert_eq!(
-            compute_corner_position(area, Corner::BottomRight, 380, 220, 16),
+            compute_corner_position(area, Corner::BottomRight, 380, 220, 16, 0),
             (1524, 804)
         );
         assert_eq!(
-            compute_corner_position(area, Corner::BottomLeft, 380, 220, 16),
+            compute_corner_position(area, Corner::BottomLeft, 380, 220, 16, 0),
             (16, 804)
         );
     }
@@ -468,5 +604,40 @@ mod tests {
         let _state = query_fullscreen_state();
         let origin = detect_origin();
         let _focused = is_origin_focused(&origin);
+    }
+
+    #[test]
+    fn stacked_cards_grow_away_from_the_corner() {
+        let area = RECT {
+            left: 0,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            compute_corner_position(area, Corner::TopRight, 380, 220, 16, 232),
+            (1524, 288)
+        );
+        assert_eq!(
+            compute_corner_position(area, Corner::BottomLeft, 380, 220, 16, 232),
+            (16, 612)
+        );
+    }
+
+    #[test]
+    fn desktop_shell_is_never_an_origin() {
+        assert!(is_shell_process("explorer.exe"));
+        assert!(is_shell_process("Explorer.EXE"));
+        assert!(!is_shell_process("WindowsTerminal.exe"));
+    }
+
+    #[test]
+    fn single_instance_is_exclusive_until_released() {
+        let name = format!(r"Local\clink-test-{}", uuid::Uuid::new_v4());
+        let first = SingleInstance::acquire(&name).unwrap();
+        assert!(first.is_some());
+        assert!(SingleInstance::acquire(&name).unwrap().is_none());
+        drop(first);
+        assert!(SingleInstance::acquire(&name).unwrap().is_some());
     }
 }

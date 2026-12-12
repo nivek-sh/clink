@@ -98,7 +98,9 @@ The MCP server advertises instructions telling the client model:
 - **Framing:** Newline-delimited JSON (NDJSON) over full-duplex pipe connections.
 - **Concurrency:** Multiple `clink.exe mcp` instances may connect simultaneously; each open `ask` request has a unique `request_id`.
 - **Origin Metadata:** On connect/request, `clink.exe mcp` sends the detected originating process ID (`origin_pid`), top-level window handle (`origin_hwnd`, if resolved), executable name, and working directory / project name.
-- **Cancellation:** If an `clink.exe mcp` process disconnects (e.g., user aborted the agent turn), the daemon detects pipe EOF and automatically removes any pending card belonging to that connection.
+- **Cancellation:** If a `clink.exe mcp` process disconnects or its MCP client cancels the `ask` call (e.g., user aborted the agent turn), the pipe closes and the daemon automatically removes any pending card belonging to that connection.
+- **Daemon lifetime:** An auto-launched daemon is detached from the MCP session: it does not inherit its stdio pipes, leaves its job object when allowed, and keeps running after the session ends.
+- **Shutdown:** Quitting clink, or disabling notifications, answers every pending `ask` with `disabled` so waiting agents fall back to their native prompt.
 
 ---
 
@@ -120,7 +122,7 @@ The MCP server advertises instructions telling the client model:
 
 ### Focus & Fullscreen Strategy (Layered)
 1. **No Focus Steal on Appear:** The `gpui` window obtains its Win32 `HWND` via `raw-window-handle`, sets `HWND_TOPMOST`, and shows using `SW_SHOWNOACTIVATE` / `SWP_NOACTIVATE` so borderless and DX11/DX12 Fullscreen-Optimized games are never minimized or interrupted. Clicking the card activates it normally for typing.
-2. **Focus-Aware Skip:** Before showing any card, the daemon compares `GetForegroundWindow()` against `origin_hwnd` / `origin_pid`. If the user is already focused on the originating app, the card is skipped immediately.
+2. **Focus-Aware Skip:** Before showing any card, the daemon compares `GetForegroundWindow()` against `origin_hwnd` / `origin_pid`. If the user is already focused on the originating app, the card is skipped immediately. The desktop shell (`explorer.exe`) is never treated as an origin, even when it is the parent process of a terminal.
 3. **Exclusive Fullscreen Fallback:** When `SHQueryUserNotificationState` reports `QUNS_RUNNING_D3D_FULL_SCREEN`, Windows bypasses the DWM compositor so no non-injected window can appear on top. clink plays a notification sound (if enabled) and keeps the `ask` card queued in the background so it is immediately visible if the user Alt+Tabs.
 4. **UIAccess Band (Phase 5):** Release builds optionally embed a manifest with `uiAccess="true"`, installed under `C:\Program Files\clink\` and signed with a local self-signed certificate so overlays sit legitimately above the taskbar and other topmost windows.
 
@@ -137,8 +139,10 @@ done_timeout_secs = 6
 exclusive_fullscreen_sound = true
 ```
 
-System tray menu actions:
-- Enable / Disable notifications
+Manual edits are picked up within a couple of seconds, without restarting clink. If the file is not valid TOML, clink keeps the last valid settings and the tray refuses to overwrite it.
+
+System tray menu actions (the icon turns gray while notifications are disabled):
+- Enable notifications (toggle)
 - Position submenu (`Top Right`, `Top Left`, `Bottom Right`, `Bottom Left`)
 - Open config file
 - Quit clink
@@ -155,13 +159,17 @@ src/
 ├── config.rs            # Human-only config model & defaults
 ├── protocol.rs          # IPC request/response & MCP domain types
 ├── mcp/
-│   └── mod.rs           # Stdio MCP server (`rmcp`) & daemon auto-launch
+│   └── mod.rs           # Stdio MCP server (`rmcp`)
 ├── daemon/
-│   └── mod.rs           # Single-instance daemon, Named Pipe server, tray
+│   └── mod.rs           # Single-instance daemon & request handling
+├── ipc/
+│   └── mod.rs           # Named Pipe client/server & daemon auto-launch
 ├── ui/
-│   └── mod.rs           # `gpui` stacked overlay cards & input handling
+│   ├── mod.rs           # `gpui` overlay host: card windows & stacking
+│   └── card.rs          # Card rendering & input handling
 └── platform/
     ├── mod.rs           # OS abstraction traits/stubs
+    ├── tray.rs          # System tray icon & human-only settings menu
     └── windows.rs       # Win32 HWND topmost/no-activate, origin detection, focus & fullscreen checks
 ```
 

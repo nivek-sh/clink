@@ -56,8 +56,8 @@ where
     W: AsyncWrite + Unpin,
     T: serde::Serialize,
 {
-    let mut bytes = serde_json::to_vec(value)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let mut bytes =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await
@@ -103,19 +103,17 @@ impl CancelSignal {
 
 #[cfg(target_os = "windows")]
 mod windows_pipe {
-    use std::os::windows::process::CommandExt;
-
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, ServerOptions};
     use tokio::task::JoinHandle;
     use tokio::time::sleep;
 
     use super::*;
+    use crate::platform::windows::spawn_detached;
 
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const MAX_CONNECT_ATTEMPTS: usize = 40;
+    /// Together with the retry delay, allows about 10 seconds for a cold daemon start.
+    const MAX_CONNECT_ATTEMPTS: usize = 200;
     const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
     /// Send one IPC request over the Windows Named Pipe and await the daemon's response.
@@ -150,7 +148,7 @@ mod windows_pipe {
                 }
                 Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
                     if auto_launch && !launched_daemon {
-                        spawn_daemon_detached()?;
+                        spawn_detached(&std::env::current_exe()?)?;
                         launched_daemon = true;
                         sleep(CONNECT_RETRY_DELAY).await;
                     } else if launched_daemon && attempt + 1 < MAX_CONNECT_ATTEMPTS {
@@ -167,17 +165,6 @@ mod windows_pipe {
             io::ErrorKind::TimedOut,
             format!("timed out connecting to clink daemon pipe '{pipe_name}'"),
         ))
-    }
-
-    fn spawn_daemon_detached() -> io::Result<()> {
-        let exe = std::env::current_exe()?;
-        std::process::Command::new(exe)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn()?;
-        Ok(())
     }
 
     /// Handle to a running Windows Named Pipe server. Dropping it stops accepting new clients.
@@ -210,10 +197,7 @@ mod windows_pipe {
     /// Each incoming request invokes `handler(request, cancel_signal)` concurrently.
     /// If the client disconnects while `handler` is awaiting user input, `cancel_signal`
     /// fires immediately so the daemon can clean up orphaned cards.
-    pub fn spawn_pipe_server<F, Fut>(
-        pipe_name: String,
-        handler: F,
-    ) -> io::Result<PipeServerHandle>
+    pub fn spawn_pipe_server<F, Fut>(pipe_name: String, handler: F) -> io::Result<PipeServerHandle>
     where
         F: Fn(IpcRequest, CancelSignal) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = IpcResponse> + Send + 'static,
@@ -364,10 +348,12 @@ mod tests {
                         notify.notify_one();
                         IpcResponse::Ask(crate::protocol::AskResponse::Disabled)
                     }
-                    IpcRequest::Ask(ask) => IpcResponse::Ask(crate::protocol::AskResponse::Answered {
-                        selected_option: None,
-                        text: Some(format!("echo: {}", ask.question)),
-                    }),
+                    IpcRequest::Ask(ask) => {
+                        IpcResponse::Ask(crate::protocol::AskResponse::Answered {
+                            selected_option: None,
+                            text: Some(format!("echo: {}", ask.question)),
+                        })
+                    }
                     IpcRequest::NotifyDone(_) => {
                         IpcResponse::NotifyDone(crate::protocol::NotifyDoneResponse::Shown)
                     }

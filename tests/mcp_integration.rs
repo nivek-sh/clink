@@ -7,11 +7,7 @@ use clink::ipc::{NO_AUTOSTART_ENV, PIPE_NAME_ENV, spawn_pipe_server};
 use clink::protocol::{
     AskResponse, DeferReason, IpcRequest, IpcResponse, NotifyDoneResponse, SkipReason,
 };
-use rmcp::{
-    ServiceExt,
-    model::CallToolRequestParams,
-    transport::TokioChildProcess,
-};
+use rmcp::{ServiceExt, model::CallToolRequestParams, transport::TokioChildProcess};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -71,10 +67,7 @@ async fn mcp_stdio_server_end_to_end_with_mock_daemon() {
         .env(NO_AUTOSTART_ENV, "1");
 
     let transport = TokioChildProcess::new(cmd).expect("failed to spawn clink mcp child");
-    let client = ()
-        .serve(transport)
-        .await
-        .expect("MCP initialize handshake failed");
+    let client = ().serve(transport).await.expect("MCP initialize handshake failed");
 
     // 1. Verify server identity and instructions.
     let peer_info = client
@@ -126,7 +119,10 @@ async fn mcp_stdio_server_end_to_end_with_mock_daemon() {
 
     // 4. Call `ask` for deferred / disabled / skipped flows.
     for (question, expected) in [
-        ("defer-view", json!({ "status": "deferred", "reason": "view" })),
+        (
+            "defer-view",
+            json!({ "status": "deferred", "reason": "view" }),
+        ),
         ("when-disabled", json!({ "status": "disabled" })),
         (
             "when-focused",
@@ -135,12 +131,8 @@ async fn mcp_stdio_server_end_to_end_with_mock_daemon() {
     ] {
         let out = client
             .call_tool(
-                CallToolRequestParams::new("ask").with_arguments(
-                    json!({ "question": question })
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
+                CallToolRequestParams::new("ask")
+                    .with_arguments(json!({ "question": question }).as_object().unwrap().clone()),
             )
             .await
             .expect("ask call failed");
@@ -167,9 +159,8 @@ async fn mcp_stdio_server_end_to_end_with_mock_daemon() {
     // 6. Verify invalid empty question is rejected.
     let empty_err = client
         .call_tool(
-            CallToolRequestParams::new("ask").with_arguments(
-                json!({ "question": "   " }).as_object().unwrap().clone(),
-            ),
+            CallToolRequestParams::new("ask")
+                .with_arguments(json!({ "question": "   " }).as_object().unwrap().clone()),
         )
         .await;
     assert!(empty_err.is_err(), "empty question should fail validation");
@@ -236,10 +227,7 @@ async fn mcp_client_disconnect_cancels_inflight_ask_on_daemon() {
         .env(NO_AUTOSTART_ENV, "1");
 
     let transport = TokioChildProcess::new(cmd).expect("failed to spawn clink mcp child");
-    let client = ()
-        .serve(transport)
-        .await
-        .expect("MCP initialize handshake failed");
+    let client = ().serve(transport).await.expect("MCP initialize handshake failed");
 
     let peer = client.peer().clone();
     let inflight = tokio::spawn(async move {
