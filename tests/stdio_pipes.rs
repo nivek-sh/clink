@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -21,25 +20,26 @@ fn windows_subsystem_binary_preserves_piped_stdout_and_stderr() {
         "unexpected stdout from clink --version: {stdout:?}"
     );
 
-    // Verify redirected stdin + stderr work cleanly when spawned like an MCP host.
-    let mut child = Command::new(bin)
+    // Verify `clink mcp` keeps stdout completely clean and writes diagnostics only to stderr
+    // when stdin closes before the MCP initialize handshake.
+    let mcp_out = Command::new(bin)
         .arg("mcp")
-        .stdin(Stdio::piped())
+        .env("CLINK_NO_AUTOSTART", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .expect("failed to spawn clink mcp");
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
-    }
-
-    let mcp_out = child
-        .wait_with_output()
-        .expect("failed waiting for clink mcp");
+    assert!(!mcp_out.status.success());
+    assert!(
+        mcp_out.stdout.is_empty(),
+        "clink mcp wrote unexpected bytes to stdout: {:?}",
+        String::from_utf8_lossy(&mcp_out.stdout)
+    );
     let stderr = String::from_utf8_lossy(&mcp_out.stderr);
     assert!(
-        stderr.contains("MCP server is not implemented yet"),
-        "unexpected stderr from clink mcp: {stderr:?}"
+        stderr.contains("initialize"),
+        "expected initialize diagnostic on stderr, got: {stderr:?}"
     );
 }
