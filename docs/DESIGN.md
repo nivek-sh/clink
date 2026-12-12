@@ -108,7 +108,8 @@ The MCP server advertises instructions telling the client model:
 
 | User Action | Result Sent to AI | Screen Behavior |
 |---|---|---|
-| Submit answer (option and/or text) | `answered` with payload | Card closes |
+| Click an option button | `answered` with `selected_option` immediately on click | Card closes |
+| Type text + press `Enter` or **Send** | `answered` with `text` | Card closes |
 | **Close (✕)** | `deferred` (`reason: "dismissed"`) | Card closes; user stays in current app/game |
 | **View** | `deferred` (`reason: "view"`) | Card closes; originating app window is restored and brought to foreground |
 
