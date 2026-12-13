@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -613,8 +613,7 @@ fn shorten(text: &str, max: usize) -> String {
     }
 }
 
-/// Build the tray icon in code: a card on a rounded tile, blue when enabled and gray when not,
-/// with a red badge counting waiting questions or a pause sign.
+/// Use the app logo with a badge counting waiting questions or showing a pause sign.
 fn create_icon(look: IconLook) -> HICON {
     let pixels = icon_pixels(look);
     let mask = [0u8; ICON_SIZE * ICON_SIZE / 8];
@@ -646,17 +645,24 @@ const DIGITS: [[u8; 5]; 10] = [
 ];
 const PLUS: [u8; 5] = [0b000, 0b010, 0b111, 0b010, 0b000];
 
-/// BGRA pixels, top row first.
+/// Decode the embedded logo once, even when the pending count changes frequently.
+static LOGO: LazyLock<image::RgbaImage> = LazyLock::new(|| {
+    let size = ICON_SIZE as u32;
+    image::load_from_memory_with_format(
+        include_bytes!("../../assets/clink.png"),
+        image::ImageFormat::Png,
+    )
+    .expect("invalid embedded clink logo")
+    .resize_exact(size, size, image::imageops::FilterType::Triangle)
+    .into_rgba8()
+});
+
+/// Premultiplied BGRA pixels, top row first.
 fn icon_pixels(look: IconLook) -> Vec<u8> {
     const TRANSPARENT: [u8; 4] = [0, 0, 0, 0];
     const WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
     const BADGE_RED: [u8; 4] = [0x44, 0x44, 0xEF, 0xFF];
     const BADGE_AMBER: [u8; 4] = [0x24, 0xBF, 0xFB, 0xFF];
-    let tile: [u8; 4] = if look.enabled {
-        [0xF6, 0x82, 0x3B, 0xFF]
-    } else {
-        [0x80, 0x72, 0x6B, 0xFF]
-    };
 
     // Badge: a circle in the bottom-right corner.
     let (badge_x, badge_y, badge_radius) = (24i32, 24i32, 8i32);
@@ -692,34 +698,18 @@ fn icon_pixels(look: IconLook) -> Vec<u8> {
                     continue;
                 }
             }
-            let in_tile = in_rounded_rect(x, y, (1, 1), (30, 30), 7);
-            let in_card = in_rounded_rect(x, y, (6, 8), (25, 23), 3);
-            let in_text = (9..=22).contains(&x) && (12..=13).contains(&y)
-                || (9..=16).contains(&x) && (17..=18).contains(&y);
-            pixels.extend(match (in_tile, in_card, in_text) {
-                (_, true, false) => WHITE,
-                (true, _, _) => tile,
-                _ => TRANSPARENT,
-            });
+            let [r, g, b, a] = LOGO.get_pixel(x as u32, y as u32).0;
+            let rgb = if look.enabled {
+                [b, g, r]
+            } else {
+                let gray = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+                [gray as u8; 3]
+            };
+            pixels.extend(rgb.map(|c| ((u16::from(c) * u16::from(a) + 127) / 255) as u8));
+            pixels.push(a);
         }
     }
     pixels
-}
-
-/// Whether `(x, y)` lies in the rectangle spanning `min..=max` with corners of `radius`.
-fn in_rounded_rect(
-    x: usize,
-    y: usize,
-    min: (usize, usize),
-    max: (usize, usize),
-    radius: usize,
-) -> bool {
-    if x < min.0 || y < min.1 || x > max.0 || y > max.1 {
-        return false;
-    }
-    let dx = x.abs_diff(x.clamp(min.0 + radius, max.0 - radius));
-    let dy = y.abs_diff(y.clamp(min.1 + radius, max.1 - radius));
-    dx * dx + dy * dy <= radius * radius
 }
 
 #[cfg(test)]
@@ -741,6 +731,13 @@ mod tests {
         assert_eq!(enabled.len(), ICON_SIZE * ICON_SIZE * 4);
         assert_eq!(enabled[3], 0, "corner pixel should be transparent");
         assert_ne!(enabled, disabled);
+        let (colors, _) = enabled.as_chunks::<4>();
+        let (grays, _) = disabled.as_chunks::<4>();
+        for (color, gray) in colors.iter().zip(grays) {
+            assert_eq!(color[3], gray[3]);
+            assert_eq!(gray[..3], [gray[0]; 3]);
+            assert!(color[..3].iter().all(|&channel| channel <= color[3]));
+        }
     }
 
     #[test]

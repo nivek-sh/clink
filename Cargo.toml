@@ -9,6 +9,7 @@ repository = "https://github.com/nivek-sh/clink"
 [dependencies]
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6.2"
 rmcp = { version = "3.13.0", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 schemars = "1.2.3"

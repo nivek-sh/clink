@@ -1,88 +1,114 @@
-# clink MCP
+<p align="center">
+  <img src="assets/clink.png" width="96" height="96" alt="">
+</p>
 
-> Always-on-top cards for when your AI agent needs you.
+<h1 align="center">clink MCP</h1>
 
-[![Download for Windows](https://img.shields.io/github/v/release/nivek-sh/clink?label=Download%20for%20Windows&logo=windows&style=for-the-badge&color=3B82F6)](https://github.com/nivek-sh/clink/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/nivek-sh/clink/ci.yml?branch=master&label=CI&style=for-the-badge)](https://github.com/nivek-sh/clink/actions/workflows/ci.yml)
+<p align="center">
+  <strong>Answer your AI agent without switching apps.</strong><br>
+  Interactive cards for Windows 10 and 11 · x64
+</p>
 
-You leave an agent working and go play a game or watch something. The agent stops to ask you a question… and waits for an hour without you noticing. **clink MCP** shows that question as a small card on top of everything, without stealing focus, so you answer it in a second and carry on.
+<p align="center">
+  <a href="https://github.com/nivek-sh/clink/releases/latest"><img alt="Download the latest release for Windows" src="https://img.shields.io/github/v/release/nivek-sh/clink?label=Download%20for%20Windows&amp;color=155EEF&amp;style=flat-square"></a>
+  <a href="https://github.com/nivek-sh/clink/actions/workflows/ci.yml"><img alt="Windows CI" src="https://img.shields.io/github/actions/workflow/status/nivek-sh/clink/ci.yml?branch=master&amp;label=Windows%20CI&amp;style=flat-square"></a>
+</p>
 
-![A question card appears over a game, is answered from the keyboard, and a done notice follows](docs/images/demo.gif)
+When your agent needs a decision, clink shows the question over your game, video, or desktop. The card appears without taking focus. Pick an option or type a reply, and the agent can keep working. A brief **Done** card lets you know when it finishes.
 
-It works with any [MCP](https://modelcontextprotocol.io) client: [T3 Code](https://github.com/pingdotgg/t3code), Claude Code, Codex and others.
+<p align="center">
+  <img src="docs/images/demo.gif" width="616" alt="A card asks which database to use. A reply is followed by a completion notice.">
+</p>
 
-## Install
+## Get started
 
-**[Download the setup program](https://github.com/nivek-sh/clink/releases/latest)** (`clink-mcp-<version>-setup.exe`) and run it. It installs for your account only and needs no administrator rights.
+### 1. Install clink
 
-Or install from PowerShell:
+[Download the latest release](https://github.com/nivek-sh/clink/releases/latest) and run the file ending in **`-setup.exe`**. It installs for your Windows account without administrator rights. For a portable copy, extract the **`-windows-x64.zip`** file and run `clink.exe`.
+
+<details>
+<summary>Install from PowerShell or choose a specific version</summary>
+
+Install the latest release with this command.
 
 ```powershell
 irm https://raw.githubusercontent.com/nivek-sh/clink/master/install.ps1 | iex
 ```
 
-A specific version:
+To install a specific version, use its release tag.
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nivek-sh/clink/master/install.ps1))) -Version v1.0.0
 ```
 
-The script checks the release's signature and checksum before it runs anything. It also takes `-Autostart`, `-NoLaunch`, `-InstallDir <folder>` and `-Uninstall`. Each release also has a portable zip.
+The [install script](install.ps1) verifies the signed checksums and the setup program's SHA-256 hash before launching it. See [installation options](docs/SETUP.md#1-install-clink-mcp) for startup, custom folders, and removal.
 
-Then open clink from the tray and go to **Integrations**: it shows the exact command or settings for your AI app, ready to copy. See [docs/SETUP.md](docs/SETUP.md) for details.
+</details>
 
-## What it does
+### 2. Connect your agent
 
-<img src="docs/images/card-question.png" alt="A question card with three options and a text box" width="380" align="right">
+Click the clink icon in the system tray and open **Integrations**. Copy the settings for your client, then start a new session in that client.
 
-- **Questions (`ask`).** A card with the agent's question, options to pick and/or a text box. It stays until you act: answer, **✕** to answer in the agent's app instead, or **View** to jump to that app.
-- **Keyboard first.** Press `1`–`9` to pick an option, arrows or `Tab` to move, `Enter` to answer, `Esc` to close.
-- **Done notices (`notify_done`).** A short card when an agent finishes, which goes away by itself. The countdown waits while you play in exclusive fullscreen.
-- **Never in the way.** Cards do not take focus from games or videos, stack when several agents ask at once, and stay away while you are already looking at the agent's app.
-- **Do not disturb.** Pause for 15 minutes, an hour or until tomorrow; agents ask in their own app meanwhile, and notices go to **Recent**.
-- **Survives restarts and short time limits.** Questions outlive clink updates and clients that cancel slow tool calls, like Codex after 60 seconds.
-- **Updates itself** when you click **Install**, after checking the release's signature.
+| Client | Where to use the copied settings |
+| --- | --- |
+| [T3 Code](docs/SETUP.md#t3-code) | In settings, add an MCP server named `clink`. Paste the executable path as the command and add `mcp` as the argument. |
+| [Claude Code](docs/SETUP.md#claude-code) | Run the copied `claude mcp add` command in PowerShell. |
+| [Codex](docs/SETUP.md#codex) | Add the copied block to `~/.codex/config.toml`. |
+| [Other MCP clients](docs/SETUP.md#other-apps) | Choose stdio transport and run `clink.exe` with the argument `mcp`. |
 
-<br clear="right">
+### 3. Try a question
 
-## Your settings stay yours
+Open **General → Test question** to try a card locally. To test the full connection, send this prompt to your agent and switch to another window.
 
-The AI cannot see or change clink's settings: they are not part of the MCP interface. Change them in the settings window (click the tray icon) or in `%APPDATA%\clink-mcp\config.toml`.
+> Use clink to ask which database I prefer. Offer PostgreSQL and SQLite. After I answer, use clink to notify me of my choice.
 
-![The settings window](docs/images/settings.png)
+**Still looking at the agent's window?** clink skips the overlay when that window is in front. If the card never appears, check **Integrations → Connected agents** and the [troubleshooting guide](docs/SETUP.md#troubleshooting).
 
-- Show cards, or let agents ask in their own app.
-- Corner and monitor: primary, the one with the mouse, the one with the active window, or a specific display.
-- How long done notices stay, and a beep while a game runs in exclusive fullscreen.
-- Start with Windows, automatic update checks.
+## Answer a card
+
+| Action | What happens |
+| --- | --- |
+| Click an option or send a reply | The card closes and the agent receives your answer. |
+| Click **View** | clink brings the originating app forward and asks the agent to repeat the question there. |
+| Click **×** or press `Esc` | clink asks the agent to repeat the question in its own app without bringing it forward. |
+
+Once the card has focus, use `Tab` to move between choices and the text box. Press `1`–`9` to pick an option, or `Alt` + a number while typing. Use `Enter` to submit and `Shift` + `Enter` for a new line.
+
+## Choose when and where cards appear
+
+- **Placement.** Pick a corner and a monitor, or follow the pointer or active window. Questions from multiple agents stack, and the tray icon counts pending answers.
+- **Quiet time.** Pause cards for 15 minutes, an hour, or until tomorrow. Agents ask in their own apps while paused. Right-click the tray icon and open **Recent notices** to catch up on completed tasks.
+- **Games.** Cards work over windowed and borderless games. In exclusive fullscreen, cards stay hidden until you switch back. You can enable a sound for this case. The taskbar and other always-on-top windows can also [cover cards](docs/SETUP.md#staying-above-everything--uiaccess).
+
+<details>
+<summary>See the settings window</summary>
+
+![General settings with controls for startup, notification pauses, and test cards](docs/images/settings.png)
+
+</details>
 
 ## How it works
 
-One program, `clink.exe`, in two roles:
+clink exposes two [Model Context Protocol](https://modelcontextprotocol.io) tools. The agent calls `ask` for a decision and `notify_done` for a completion notice. For clients with a time limit, `ask` can return `pending` while the card stays open. The agent calls `ask` again with the same `question_id` to wait for your reply.
 
-- `clink.exe` runs in the system tray and shows the cards.
-- `clink.exe mcp` is the MCP server your AI app starts. It talks to the tray app over a local named pipe and starts it when needed.
+You can [add instructions for your agent](docs/SETUP.md#3-tell-your-agent-when-to-use-it) to tell it when to use each tool.
 
-Everything stays on your computer. The only network request is the update check against GitHub, which you can turn off. See [docs/DESIGN.md](docs/DESIGN.md) for the design.
+Your client launches `clink.exe mcp`, which starts the tray app if needed. The two processes exchange questions and answers over a local Windows named pipe. Replies go back to your agent through its client. Neither MCP tool can read or change your clink settings.
 
-## Limits
+The tray app keeps the last 15 completion notices in memory. Settings live in `%APPDATA%\clink-mcp\config.toml`. In **About**, you can turn off daily GitHub update checks or click **Install** to [apply a verified update](docs/SETUP.md#updating).
 
-- Windows 10 and 11 only.
-- Cards cannot appear over games in *exclusive* fullscreen; clink beeps instead and the card waits for you. Borderless and windowed games are fine.
-- Plain always-on-top windows can be covered by the taskbar. [Building it yourself with `-UiAccess`](docs/SETUP.md#staying-above-everything--uiaccess) removes that limit.
+## Build from source
 
-clink MCP is not related to [Clink](https://github.com/chrisant996/clink), the cmd.exe enhancement.
-
-## Building
+Use the Rust MSVC toolchain and the Windows SDK. Packaging also requires [NSIS](https://nsis.sourceforge.io/).
 
 ```powershell
-cargo build --release      # target\release\clink.exe
-cargo test
-./scripts/package.ps1      # setup program, zip and checksums in dist\ (needs NSIS)
+cargo build --release --locked
+cargo test --all-targets --locked
+.\scripts\package.ps1 -NoBuild
 ```
 
-Changes are listed in [CHANGELOG.md](CHANGELOG.md). Versions follow [Semantic Versioning](https://semver.org).
+The executable is in `target\release` and the installer, portable archive, and checksums are in `dist`.
 
-## License
+[Setup guide](docs/SETUP.md) · [Architecture and MCP tools](docs/DESIGN.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
-[MIT](LICENSE)
+clink MCP is independent of [Clink for cmd.exe](https://github.com/chrisant996/clink).

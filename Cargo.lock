@@ -748,6 +748,7 @@ dependencies = [
  "embed-resource",
  "gpui",
  "gpui_platform",
+ "image",
  "minisign",
  "minisign-verify",
  "raw-window-handle",
