@@ -4,6 +4,12 @@ All notable changes to clink MCP are listed here. Versions follow
 [Semantic Versioning](https://semver.org): the MCP tools, their results and the command line are
 the public interface.
 
+## [1.0.1] - 2026-12-13
+
+### Changed
+
+- New logo for the executable, the setup program and the tray icon.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
@@ -51,5 +57,6 @@ First version, built from source and installed with a script: the `ask` and `not
 tools, always-on-top cards that do not take focus, a tray app with human-only settings, start with
 Windows, and an optional UIAccess installation.
 
+[1.0.1]: https://github.com/nivek-sh/clink/releases/tag/v1.0.1
 [1.0.0]: https://github.com/nivek-sh/clink/releases/tag/v1.0.0
 [0.1.0]: https://github.com/nivek-sh/clink/commit/2f59721

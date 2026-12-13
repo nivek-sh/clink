@@ -1,6 +1,6 @@
 [package]
 name = "clink"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Always-on-top interactive overlay notifications and MCP server for AI agents"
 license = "MIT"
