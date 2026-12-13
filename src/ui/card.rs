@@ -41,6 +41,8 @@ pub(super) struct CardView {
     body_scroll: ScrollHandle,
     /// Cards that do not fit on screen, announced by the last visible one.
     waiting: usize,
+    /// Option chosen with the arrow keys or Tab, picked with Enter.
+    highlighted: Option<usize>,
 }
 
 impl CardView {
@@ -74,6 +76,7 @@ impl CardView {
             input,
             body_scroll: ScrollHandle::new(),
             waiting: 0,
+            highlighted: None,
         }
     }
 
@@ -114,19 +117,103 @@ impl CardView {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
-            self.finish(CardOutcome::Dismissed, cx);
+    fn options(&self) -> &[AskOption] {
+        match &self.content {
+            CardContent::Ask(request) => &request.options,
+            CardContent::Done(_) => &[],
         }
+    }
+
+    /// Keyboard use, once the user clicked the card: Escape closes it; 1-9 (Alt+1-9 while typing)
+    /// pick an option; arrows (also from an empty text box) and Tab move between options and the
+    /// text box; Enter or Space pick the highlighted option.
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let typing = self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.focus_handle(cx).is_focused(window));
+        let count = self.options().len();
+
+        match keystroke.key.as_str() {
+            "escape" => self.finish(CardOutcome::Dismissed, cx),
+            digit
+                if digit.len() == 1
+                    && digit.as_bytes()[0].is_ascii_digit()
+                    && !modifiers.control
+                    && !modifiers.platform
+                    && (modifiers.alt || !typing) =>
+            {
+                let index = usize::from(digit.as_bytes()[0] - b'0');
+                if let Some(option) = index.checked_sub(1).and_then(|i| self.options().get(i)) {
+                    let id = option.id.clone();
+                    self.finish(CardOutcome::Option(id), cx);
+                    cx.stop_propagation();
+                }
+            }
+            // From the text box only while it is empty, so arrows still move through a reply.
+            "down" | "up" if count > 0 && (!typing || self.input_is_empty(cx)) => {
+                let next = match (self.highlighted, keystroke.key.as_str()) {
+                    (None, "down") => 0,
+                    (None, _) => count - 1,
+                    (Some(index), "down") => (index + 1) % count,
+                    (Some(index), _) => (index + count - 1) % count,
+                };
+                self.highlighted = Some(next);
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+            "tab" if count > 0 || self.input.is_some() => {
+                // Stops: each option, then the text box if there is one.
+                let stops = count + usize::from(self.input.is_some());
+                let current = if typing {
+                    Some(count)
+                } else {
+                    self.highlighted
+                };
+                let next = match (current, modifiers.shift) {
+                    (None, false) => 0,
+                    (None, true) => stops - 1,
+                    (Some(current), false) => (current + 1) % stops,
+                    (Some(current), true) => (current + stops - 1) % stops,
+                };
+                if next == count {
+                    self.highlighted = None;
+                    if let Some(input) = &self.input {
+                        input.focus_handle(cx).focus(window, cx);
+                    }
+                } else {
+                    self.highlighted = Some(next);
+                    self.focus_handle.focus(window, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" | "space" if !typing => {
+                if let Some(option) = self.highlighted.and_then(|i| self.options().get(i)) {
+                    let id = option.id.clone();
+                    self.finish(CardOutcome::Option(id), cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn input_is_empty(&self, cx: &gpui::App) -> bool {
+        self.input
+            .as_ref()
+            .is_none_or(|input| input.read(cx).text().is_empty())
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> Div {
         let origin = self.content.origin();
-        let badge = match (&origin.app_name, &origin.source_label) {
-            (Some(app), Some(source)) => format!("{app} · {source}"),
-            (Some(name), None) | (None, Some(name)) => name.clone(),
-            (None, None) => "AI agent".to_string(),
-        };
+        let badge = origin.display_label();
         let done = matches!(self.content, CardContent::Done(_));
 
         div()
@@ -207,19 +294,22 @@ impl CardView {
                             .child(SharedString::from(context)),
                     )
                 })
-                .children(
-                    request
-                        .options
-                        .iter()
-                        .enumerate()
-                        .map(|(index, option)| Self::render_option(index, option, cx)),
-                )
+                .children(request.options.iter().enumerate().map(|(index, option)| {
+                    Self::render_option(index, option, self.highlighted == Some(index), cx)
+                }))
                 .children(self.input.clone()),
         }
     }
 
-    fn render_option(index: usize, option: &AskOption, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_option(
+        index: usize,
+        option: &AskOption,
+        highlighted: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let id = option.id.clone();
+        // Keys 1-9 pick the first nine options.
+        let shortcut = (index < 9).then(|| SharedString::from((index + 1).to_string()));
         div()
             .id(("option", index))
             .cursor_pointer()
@@ -230,8 +320,13 @@ impl CardView {
             .py_1p5()
             .rounded_lg()
             .border_1()
-            .bg(rgba(0xFFFFFF0D))
-            .border_color(rgba(0xFFFFFF1C))
+            .map(|option| {
+                if highlighted {
+                    option.bg(rgba(0x5B9BFF2E)).border_color(rgba(0x5B9BFFAA))
+                } else {
+                    option.bg(rgba(0xFFFFFF0D)).border_color(rgba(0xFFFFFF1C))
+                }
+            })
             .hover(|style| style.bg(rgba(0x5B9BFF2E)).border_color(rgba(0x5B9BFFAA)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.finish(CardOutcome::Option(id.clone()), cx);
@@ -250,6 +345,7 @@ impl CardView {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
                     .min_w_0()
                     .text_xs()
                     .text_color(rgb(0xE6EAF0))
@@ -262,6 +358,15 @@ impl CardView {
                         )
                     }),
             )
+            .when_some(shortcut, |option, key| {
+                option.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(0x6B7280))
+                        .child(key),
+                )
+            })
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> Div {

@@ -1,8 +1,11 @@
 //! Overlay host: turns [`UiCommand`]s into stacked, topmost, non-activating card windows.
 
 mod card;
+mod settings;
 mod text_field;
+mod widgets;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -12,7 +15,8 @@ use gpui::{
 use tokio::sync::{mpsc, oneshot};
 
 use self::card::{CardContent, CardView};
-use crate::config::{Config, Corner};
+use crate::config::{Config, ConfigStore, Corner, MonitorChoice};
+use crate::daemon::state::DaemonState;
 use crate::protocol::{
     AskOption, AskRequest, AskResponse, DeferReason, NotifyDoneRequest, OriginInfo,
 };
@@ -44,9 +48,22 @@ pub enum UiCommand {
     Remove { request_id: String },
     /// Apply new human-only settings to the cards already on screen.
     ConfigChanged(Config),
+    /// Show the settings window, with a welcome message the first time clink runs.
+    OpenSettings { welcome: bool },
     /// Close every card and exit the overlay loop.
     Quit,
 }
+
+/// What the settings window works with; absent in `clink demo`.
+#[derive(Clone)]
+pub struct OverlayServices {
+    pub config: ConfigStore,
+    pub state: Arc<DaemonState>,
+    /// The overlay's own command channel, e.g. to show a test notification.
+    pub ui: mpsc::UnboundedSender<UiCommand>,
+}
+
+impl Global for OverlayServices {}
 
 /// How the user closed a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +117,10 @@ struct CardWindow {
 /// Open cards, oldest first, ordered from the configured corner outwards.
 struct Overlay {
     corner: Corner,
+    monitor: MonitorChoice,
+    /// Monitor the current stack of cards is on, chosen when its first card appeared so the
+    /// cards do not follow the pointer around.
+    anchor: Option<String>,
     cards: Vec<Card>,
 }
 
@@ -112,16 +133,25 @@ impl Overlay {
 }
 
 /// Run the overlay event loop on the current (main) thread until [`UiCommand::Quit`].
-pub fn run_overlay(corner: Corner, mut commands: mpsc::UnboundedReceiver<UiCommand>) {
+pub fn run_overlay(
+    config: Config,
+    services: Option<OverlayServices>,
+    mut commands: mpsc::UnboundedReceiver<UiCommand>,
+) {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             #[cfg(target_os = "windows")]
             crate::platform::windows::track_foreground_window();
             cx.set_global(Overlay {
-                corner,
+                corner: config.position,
+                monitor: config.monitor.clone(),
+                anchor: None,
                 cards: Vec::new(),
             });
+            if let Some(services) = services {
+                cx.set_global(services);
+            }
             cx.spawn(async move |cx| {
                 while let Some(command) = commands.recv().await {
                     if matches!(command, UiCommand::Quit) {
@@ -151,15 +181,24 @@ fn handle_command(command: UiCommand, cx: &mut App) {
             return_focus(&request_id, cx);
             take_card(&request_id, cx);
         }
-        UiCommand::ConfigChanged(config) => {
-            cx.global_mut::<Overlay>().corner = config.position;
-            if config.enabled {
-                relayout(cx);
-            } else {
-                close_all(cx);
-            }
-        }
+        UiCommand::ConfigChanged(config) => apply_config(&config, cx),
+        UiCommand::OpenSettings { welcome } => settings::open(welcome, cx),
         UiCommand::Quit => close_all(cx),
+    }
+}
+
+/// Apply new settings to the cards on screen.
+fn apply_config(config: &Config, cx: &mut App) {
+    let overlay = cx.global_mut::<Overlay>();
+    overlay.corner = config.position;
+    if overlay.monitor != config.monitor {
+        overlay.monitor = config.monitor.clone();
+        overlay.anchor = None;
+    }
+    if config.enabled {
+        relayout(cx);
+    } else {
+        close_all(cx);
     }
 }
 
@@ -235,18 +274,27 @@ fn open_card(content: CardContent, reply: Option<oneshot::Sender<AskResponse>>, 
 /// Close a notice once it has been visible for `timeout`.
 ///
 /// The countdown pauses while the pointer is over any card: closing one moves the others, which
-/// must not happen under the user's cursor.
+/// must not happen under the user's cursor. It also pauses while a game runs in exclusive
+/// fullscreen, which hides every card, so the notice is still there when the user comes back.
 fn start_countdown(id: String, timeout: Duration, cx: &mut App) {
+    /// Checking for fullscreen on every tick would be wasteful.
+    const FULLSCREEN_CHECK_EVERY: u32 = 5;
     let mut remaining = timeout;
+    let mut ticks = 0;
+    let mut fullscreen = false;
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(COUNTDOWN_TICK).await;
+            if ticks % FULLSCREEN_CHECK_EVERY == 0 {
+                fullscreen = is_exclusive_fullscreen();
+            }
+            ticks += 1;
             let running = cx.update(|cx| {
                 let overlay = cx.global::<Overlay>();
                 let Some(card) = overlay.card(&id) else {
                     return false;
                 };
-                if !card.visible || pointer_over_cards(overlay) {
+                if !card.visible || fullscreen || pointer_over_cards(overlay) {
                     return true;
                 }
                 remaining = remaining.saturating_sub(COUNTDOWN_TICK);
@@ -262,6 +310,17 @@ fn start_countdown(id: String, timeout: Duration, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(target_os = "windows")]
+fn is_exclusive_fullscreen() -> bool {
+    use crate::platform::{FullscreenState, windows::query_fullscreen_state};
+    query_fullscreen_state() == FullscreenState::ExclusiveFullscreen
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_exclusive_fullscreen() -> bool {
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -333,9 +392,12 @@ fn return_focus(_id: &str, _cx: &App) {}
 
 /// Remove a card from the stack, close its window and pull the remaining cards together.
 fn take_card(id: &str, cx: &mut App) -> Option<Card> {
-    let cards = &mut cx.global_mut::<Overlay>().cards;
-    let index = cards.iter().position(|card| card.id == id)?;
-    let card = cards.remove(index);
+    let overlay = cx.global_mut::<Overlay>();
+    let index = overlay.cards.iter().position(|card| card.id == id)?;
+    let card = overlay.cards.remove(index);
+    if overlay.cards.is_empty() {
+        overlay.anchor = None;
+    }
     if let Some(window) = card.window {
         close_window(window, cx);
     }
@@ -354,6 +416,7 @@ fn close_all(cx: &mut App) {
     for id in ids {
         return_focus(&id, cx);
     }
+    cx.global_mut::<Overlay>().anchor = None;
     for card in std::mem::take(&mut cx.global_mut::<Overlay>().cards) {
         if let Some(reply) = card.reply {
             let _ = reply.send(AskResponse::Disabled);
@@ -419,18 +482,21 @@ fn stack_slots(heights: &[f32], available: f32) -> Vec<Slot> {
     slots
 }
 
-/// Size, place and show all cards, starting at the configured corner.
+/// Size, place and show all cards, starting at the configured corner of the chosen monitor.
 #[cfg(target_os = "windows")]
 fn relayout(cx: &mut App) {
     use crate::platform::windows::{
-        compute_corner_position, hide_overlay_window, place_overlay_window, primary_work_area,
-        window_scale,
+        compute_corner_position, hide_overlay_window, monitor_by_device, place_overlay_window,
+        resolve_monitor, window_scale,
     };
+
+    /// Windows moved to a monitor with another scale get resized by gpui; settle them again.
+    const SETTLE_DELAY: Duration = Duration::from_millis(150);
 
     // Changing a window re-enters gpui through its window procedure, so do it from a task that is
     // not holding the app borrowed.
     cx.spawn(async move |cx| {
-        let (corner, heights, windows) = cx.update(|cx| {
+        let (corner, monitor, anchor, heights, windows) = cx.update(|cx| {
             let overlay = cx.global::<Overlay>();
             let heights: Vec<_> = overlay.cards.iter().map(|card| card.height).collect();
             let windows: Vec<_> = overlay
@@ -438,16 +504,28 @@ fn relayout(cx: &mut App) {
                 .iter()
                 .map(|card| card.window.and_then(|window| window.hwnd))
                 .collect();
-            (overlay.corner, heights, windows)
+            (
+                overlay.corner,
+                overlay.monitor.clone(),
+                overlay.anchor.clone(),
+                heights,
+                windows,
+            )
         });
-        let Some(scale) = windows.iter().flatten().next().copied().map(window_scale) else {
+        if windows.iter().flatten().next().is_none() {
             return;
-        };
+        }
+        let area = anchor
+            .as_deref()
+            .and_then(monitor_by_device)
+            .unwrap_or_else(|| resolve_monitor(&monitor));
+        let scale = area.scale;
         let physical = |logical: f32| (logical * scale).ceil() as i32;
 
-        let work_area = primary_work_area();
+        let work_area = area.work;
         let available = (work_area.bottom - work_area.top) as f32 / scale - 2.0 * SCREEN_MARGIN;
         let slots = stack_slots(&heights, available);
+        let mut unsettled = false;
         for (index, hwnd) in windows.into_iter().enumerate() {
             let Some(hwnd) = hwnd else {
                 continue;
@@ -465,11 +543,17 @@ fn relayout(cx: &mut App) {
                 physical(SCREEN_MARGIN),
                 physical(slot.offset),
             );
+            unsettled |= (window_scale(hwnd) - scale).abs() > f32::EPSILON;
             place_overlay_window(hwnd, position, (width, height));
+            unsettled |= (window_scale(hwnd) - scale).abs() > f32::EPSILON;
         }
 
         cx.update(|cx| {
-            let cards = &mut cx.global_mut::<Overlay>().cards;
+            let overlay = cx.global_mut::<Overlay>();
+            if overlay.anchor.is_none() && !overlay.cards.is_empty() {
+                overlay.anchor = Some(area.device.clone());
+            }
+            let cards = &mut overlay.cards;
             let waiting = cards.len().saturating_sub(slots.len());
             let mut views = Vec::new();
             for (index, card) in cards.iter_mut().enumerate() {
@@ -483,6 +567,11 @@ fn relayout(cx: &mut App) {
                 let _ = view.update(cx, |view, _, cx| view.set_waiting(waiting, cx));
             }
         });
+
+        if unsettled {
+            cx.background_executor().timer(SETTLE_DELAY).await;
+            cx.update(relayout);
+        }
     })
     .detach();
 }
@@ -513,6 +602,7 @@ pub fn run_demo(corner: Corner) -> Result<(), String> {
         allow_free_text: true,
         context: None,
         origin,
+        wait_limit_ms: None,
     };
 
     let (commands, receiver) = mpsc::unbounded_channel();
@@ -527,7 +617,11 @@ pub fn run_demo(corner: Corner) -> Result<(), String> {
         let _ = commands.send(UiCommand::Quit);
     });
 
-    run_overlay(corner, receiver);
+    let config = Config {
+        position: corner,
+        ..Config::default()
+    };
+    run_overlay(config, None, receiver);
     waiter
         .join()
         .map_err(|_| "demo reply thread panicked".to_string())

@@ -56,6 +56,7 @@ async fn mcp_stdio_server_end_to_end_with_mock_daemon() {
                     }),
                 },
                 IpcRequest::NotifyDone(_) => IpcResponse::NotifyDone(NotifyDoneResponse::Shown),
+                _ => IpcResponse::Ok,
             }
         }
     })
@@ -168,6 +169,12 @@ async fn mcp_stdio_server_end_to_end_with_mock_daemon() {
     // 7. Verify the mock daemon received origin metadata & source_label overrides.
     {
         let log = received_requests.lock().unwrap();
+        // The session introduces itself first, naming its client.
+        match &log[0] {
+            IpcRequest::Hello { origin } => assert!(origin.client_name.is_some()),
+            other => panic!("expected a hello first: {other:?}"),
+        }
+        let log: Vec<_> = log[1..].to_vec();
         assert_eq!(log.len(), 5);
         match &log[0] {
             IpcRequest::Ask(ask) => {
@@ -256,5 +263,109 @@ async fn mcp_client_disconnect_cancels_inflight_ask_on_daemon() {
         .expect("daemon did not observe cancellation after MCP client closed");
     assert!(saw_cancel.load(Ordering::SeqCst));
 
+    server_handle.shutdown().await;
+}
+
+/// A question survives a daemon restart (`Retry`) and a client wait limit (`pending`), and the
+/// agent gets its answer by asking again with the question id.
+#[tokio::test]
+async fn questions_survive_restarts_and_short_client_time_limits() {
+    let pipe_name = format!(r"\\.\pipe\clink-mcp-resume-{}", uuid::Uuid::new_v4());
+    let log = Arc::new(Mutex::new(Vec::<IpcRequest>::new()));
+    let captured = Arc::clone(&log);
+
+    let server_handle = spawn_pipe_server(pipe_name.clone(), move |req, _cancel| {
+        let captured = Arc::clone(&captured);
+        async move {
+            let asks_before = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| matches!(r, IpcRequest::Ask(_)))
+                .count();
+            captured.lock().unwrap().push(req.clone());
+            match req {
+                IpcRequest::Ask(_) => match asks_before {
+                    0 => IpcResponse::Retry,
+                    1 => IpcResponse::Ask(AskResponse::Pending),
+                    _ => IpcResponse::Ask(AskResponse::Answered {
+                        selected_option: Some("B".into()),
+                        text: None,
+                    }),
+                },
+                IpcRequest::AskResume(_) => IpcResponse::Ask(AskResponse::Expired),
+                _ => IpcResponse::Ok,
+            }
+        }
+    })
+    .expect("failed to start mock daemon pipe server");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clink"));
+    cmd.args(["mcp", "--max-wait", "7"])
+        .env(PIPE_NAME_ENV, &pipe_name)
+        .env(NO_AUTOSTART_ENV, "1");
+    let transport = TokioChildProcess::new(cmd).expect("failed to spawn clink mcp child");
+    let client = ().serve(transport).await.expect("MCP initialize handshake failed");
+    let call = |arguments: Value| {
+        let client = client.peer().clone();
+        async move {
+            client
+                .call_tool(
+                    CallToolRequestParams::new("ask")
+                        .with_arguments(arguments.as_object().unwrap().clone()),
+                )
+                .await
+        }
+    };
+
+    let options = json!([{ "id": "A", "label": "First" }, { "id": "B", "label": "Second" }]);
+    let first = call(json!({ "question": "Which one?", "options": options }))
+        .await
+        .unwrap();
+    let first = parse_tool_json(&first);
+    assert_eq!(first["status"], "pending");
+    let id = first["question_id"].as_str().unwrap().to_string();
+
+    let second = call(json!({ "question_id": id })).await.unwrap();
+    assert_eq!(
+        parse_tool_json(&second),
+        json!({ "status": "answered", "selected_option": "B" })
+    );
+
+    // Unknown ids are asked about at the daemon, which no longer has them.
+    let unknown = call(json!({ "question_id": "never-asked" })).await.unwrap();
+    assert_eq!(parse_tool_json(&unknown), json!({ "status": "expired" }));
+
+    // Ambiguous options never reach the daemon.
+    let duplicate = json!([{ "id": "A", "label": "One" }, { "id": "A", "label": "Two" }]);
+    assert!(
+        call(json!({ "question": "Bad", "options": duplicate }))
+            .await
+            .is_err()
+    );
+    assert!(
+        call(json!({ "question": "Bad", "options": [{ "id": "A", "label": " " }] }))
+            .await
+            .is_err()
+    );
+
+    {
+        let log = log.lock().unwrap();
+        let asks: Vec<_> = log
+            .iter()
+            .filter_map(|r| match r {
+                IpcRequest::Ask(ask) => Some(ask),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks.len(), 3, "sent again after the restart and to resume");
+        assert!(asks.iter().all(|ask| ask.request_id == id));
+        assert!(asks.iter().all(|ask| ask.wait_limit_ms == Some(7_000)));
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), client.cancel())
+        .await
+        .expect("client cancel timed out")
+        .expect("client cancel failed");
     server_handle.shutdown().await;
 }

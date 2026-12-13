@@ -1,4 +1,4 @@
-//! Embeds the executable's icon and version information on Windows.
+//! Embeds the release signing key, and on Windows the executable's icon and version information.
 //!
 //! The application manifest (DPI awareness, common controls) is embedded by gpui.
 
@@ -7,6 +7,8 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/clink.ico");
+    println!("cargo:rerun-if-changed=keys/minisign.pub");
+    embed_release_key();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -30,11 +32,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "clink"
+            VALUE "FileDescription", "clink MCP"
             VALUE "FileVersion", "{version}"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "clink.exe"
-            VALUE "ProductName", "clink"
+            VALUE "ProductName", "clink MCP"
             VALUE "ProductVersion", "{version}"
         END
     END
@@ -52,4 +54,20 @@ END
     embed_resource::compile(&script_path, embed_resource::NONE)
         .manifest_optional()
         .expect("failed to compile the executable's resources");
+}
+
+/// Updates refuse releases whose checksums are not signed by this key (`keys/minisign.pub`).
+fn embed_release_key() {
+    let path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("set by Cargo"))
+        .join("keys/minisign.pub");
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    // The file holds an "untrusted comment:" line, then the key itself.
+    let key = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("untrusted comment:"))
+        .expect("keys/minisign.pub has no key");
+    println!("cargo:rustc-env=CLINK_RELEASE_PUBLIC_KEY={key}");
 }

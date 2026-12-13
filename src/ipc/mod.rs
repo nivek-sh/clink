@@ -36,7 +36,7 @@ pub fn default_pipe_name() -> String {
         })
         .collect();
 
-    format!(r"\\.\pipe\clink-{sanitized}")
+    format!(r"\\.\pipe\{}-{sanitized}", crate::app::APP_ID)
 }
 
 /// Returns true if auto-launching the desktop daemon is permitted.
@@ -313,7 +313,7 @@ mod tests {
     fn default_pipe_name_starts_with_windows_pipe_prefix() {
         let name = default_pipe_name();
         if std::env::var(PIPE_NAME_ENV).is_err() {
-            assert!(name.starts_with(r"\\.\pipe\clink-"), "got: {name}");
+            assert!(name.starts_with(r"\\.\pipe\clink-mcp-"), "got: {name}");
         }
     }
 
@@ -357,6 +357,7 @@ mod tests {
                     IpcRequest::NotifyDone(_) => {
                         IpcResponse::NotifyDone(crate::protocol::NotifyDoneResponse::Shown)
                     }
+                    _ => IpcResponse::Ok,
                 }
             }
         })
@@ -383,6 +384,7 @@ mod tests {
             allow_free_text: true,
             context: None,
             origin: Default::default(),
+            wait_limit_ms: None,
         });
         let req2 = IpcRequest::Ask(crate::protocol::AskRequest {
             request_id: "2".into(),
@@ -391,6 +393,7 @@ mod tests {
             allow_free_text: true,
             context: None,
             origin: Default::default(),
+            wait_limit_ms: None,
         });
         let (r1, r2) = tokio::join!(
             send_request(&p1, &req1, false),
@@ -423,6 +426,7 @@ mod tests {
                     allow_free_text: true,
                     context: None,
                     origin: Default::default(),
+                    wait_limit_ms: None,
                 }),
                 false,
             )

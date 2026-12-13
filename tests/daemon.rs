@@ -96,7 +96,8 @@ fn tray_window(pid: u32) -> Option<isize> {
             GetWindowThreadProcessId(hwnd, &mut owner);
             GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32)
         };
-        if owner == search.0 && String::from_utf16_lossy(&class[..len as usize]) == "clink-tray" {
+        if owner == search.0 && String::from_utf16_lossy(&class[..len as usize]) == "clink-mcp-tray"
+        {
             search.1 = hwnd as isize;
         }
         1
@@ -124,10 +125,10 @@ async fn quit_daemon(pid: u32) {
 #[tokio::test]
 async fn daemon_is_single_instance_and_resolves_pending_questions_on_quit() {
     let sandbox = Sandbox::new("enabled = true\n");
-    let mut daemon = sandbox.clink(&[]).spawn().unwrap();
+    let mut daemon = sandbox.clink(&["--background"]).spawn().unwrap();
     sandbox.wait_until_ready().await;
 
-    let second = timeout(TIMEOUT, sandbox.clink(&[]).output())
+    let second = timeout(TIMEOUT, sandbox.clink(&["--background"]).output())
         .await
         .expect("second instance should exit on its own")
         .unwrap();
@@ -143,6 +144,7 @@ async fn daemon_is_single_instance_and_resolves_pending_questions_on_quit() {
             allow_free_text: true,
             context: None,
             origin: OriginInfo::default(),
+            wait_limit_ms: None,
         });
         send_request(&pipe, &request, false).await
     });
@@ -155,6 +157,51 @@ async fn daemon_is_single_instance_and_resolves_pending_questions_on_quit() {
     assert_eq!(answer, IpcResponse::Ask(AskResponse::Disabled));
     let status = timeout(TIMEOUT, daemon.wait()).await.unwrap().unwrap();
     assert!(status.success());
+}
+
+/// `clink quit --restart` (used by updates) ends the daemon but tells waiting sessions to send
+/// their questions again instead of giving up on them.
+#[tokio::test]
+async fn quit_for_a_restart_keeps_pending_questions() {
+    let sandbox = Sandbox::new("enabled = true\n");
+    let mut daemon = sandbox.clink(&["--background"]).spawn().unwrap();
+    sandbox.wait_until_ready().await;
+
+    let pipe = sandbox.pipe.clone();
+    let pending = tokio::spawn(async move {
+        let request = IpcRequest::Ask(AskRequest {
+            request_id: "kept".into(),
+            question: "clink integration test".into(),
+            options: vec![],
+            allow_free_text: true,
+            context: None,
+            origin: OriginInfo::default(),
+            wait_limit_ms: None,
+        });
+        send_request(&pipe, &request, false).await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let quit = timeout(TIMEOUT, sandbox.clink(&["quit", "--restart"]).output())
+        .await
+        .expect("quit should return once the daemon exited")
+        .unwrap();
+    assert!(
+        quit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quit.stderr)
+    );
+    let answer = timeout(TIMEOUT, pending).await.unwrap().unwrap().unwrap();
+    assert_eq!(answer, IpcResponse::Retry);
+    let status = timeout(TIMEOUT, daemon.wait()).await.unwrap().unwrap();
+    assert!(status.success());
+
+    // Nothing to quit any more.
+    let again = timeout(TIMEOUT, sandbox.clink(&["quit"]).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(again.status.success());
 }
 
 /// Closing the MCP session must not stop the daemon it launched, and that daemon must not keep the

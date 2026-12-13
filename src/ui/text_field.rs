@@ -91,6 +91,10 @@ impl TextField {
         let modifiers = event.keystroke.modifiers;
         // AltGr arrives as Ctrl+Alt and must keep producing characters such as `@`.
         let control = modifiers.control && !modifiers.alt;
+        // From an empty text box, the arrows move to the card's options.
+        if self.text().is_empty() && matches!(event.keystroke.key.as_str(), "up" | "down") {
+            return;
+        }
 
         if !self.edit_with_key(&event.keystroke.key, control, modifiers.shift, cx) {
             let Some(target) = self.movement_target(&event.keystroke.key, control, modifiers.shift)

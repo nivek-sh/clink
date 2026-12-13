@@ -16,7 +16,7 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Task Manager and Settings record that the user turned a startup app off.
 const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const VALUE_NAME: &str = "clink";
+const VALUE_NAME: &str = crate::app::APP_ID;
 
 /// Whether this copy of clink starts when the user signs in.
 pub fn is_enabled() -> bool {
@@ -42,8 +42,9 @@ fn launcher_path() -> io::Result<PathBuf> {
     }
 }
 
+/// Starts in the tray without opening any window.
 fn command_line(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" --background", exe.display())
 }
 
 fn entry_enabled(run_key: &str, approved_key: &str, exe: &Path) -> bool {
@@ -190,7 +191,7 @@ mod tests {
         assert!(!enabled(Path::new(r"C:\elsewhere\clink.exe")));
         assert_eq!(
             read_string(&keys.run).as_deref(),
-            Some(r#""C:\Programs with spaces\clink.exe""#)
+            Some(r#""C:\Programs with spaces\clink.exe" --background"#)
         );
 
         delete_value(&keys.run).unwrap();

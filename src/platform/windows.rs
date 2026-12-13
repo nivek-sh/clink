@@ -7,40 +7,47 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, POINT, RECT,
+    INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CREATE_BREAKAWAY_FROM_JOB, CreateMutexW, CreateProcessW, DETACHED_PROCESS,
-    GetCurrentProcessId, GetCurrentThreadId, PROCESS_INFORMATION, STARTUPINFOW,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE,
+    STARTUPINFOW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::{
     QUERY_USER_NOTIFICATION_STATE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_FLAG_NO_UI,
     SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHQueryUserNotificationState, ShellExecuteExW,
     ShellExecuteW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EVENT_SYSTEM_FOREGROUND, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, MB_ICONINFORMATION, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, BringWindowToTop, EVENT_SYSTEM_FOREGROUND, EnumWindows, GW_OWNER,
+    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, MB_ICONINFORMATION, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
 };
+use windows_sys::core::BOOL;
 
 use super::FullscreenState;
-use crate::config::Corner;
+use crate::config::{Corner, MonitorChoice};
 use crate::protocol::OriginInfo;
 
 const MAX_ANCESTOR_DEPTH: usize = 24;
@@ -92,6 +99,7 @@ pub fn detect_origin() -> OriginInfo {
                 hwnd: Some(win.hwnd),
                 app_name,
                 source_label,
+                client_name: None,
             };
         }
     }
@@ -107,6 +115,7 @@ pub fn detect_origin() -> OriginInfo {
         hwnd: None,
         app_name,
         source_label,
+        client_name: None,
     }
 }
 
@@ -198,6 +207,16 @@ pub fn return_focus_from(hwnd: isize) {
     }
 }
 
+/// Bring one of our own windows (such as the settings) to the front.
+pub fn bring_to_front(hwnd: isize) -> bool {
+    focus_window(hwnd)
+}
+
+/// Let process `pid` take the foreground, e.g. the daemon about to show its settings for us.
+pub fn allow_foreground(pid: u32) {
+    unsafe { AllowSetForegroundWindow(pid) };
+}
+
 fn focus_window(hwnd: isize) -> bool {
     let hwnd = hwnd as HWND;
 
@@ -238,25 +257,6 @@ fn focus_window(hwnd: isize) -> bool {
 pub fn play_fallback_sound() {
     unsafe {
         MessageBeep(MB_ICONINFORMATION);
-    }
-}
-
-/// Return the primary monitor's usable work area (excluding taskbar) in physical pixels.
-pub fn primary_work_area() -> RECT {
-    unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            info.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            }
-        }
     }
 }
 
@@ -399,14 +399,28 @@ impl Drop for SingleInstance {
     }
 }
 
-/// Start `exe` without arguments as a background process independent from this one.
+/// Start the daemon `exe` in the background as a process independent from this one.
 ///
 /// Uses `CreateProcessW` directly because `std::process::Command` always lets the child inherit
 /// handles. `clink mcp` receives its stdio pipes as inheritable handles, and a resident child
 /// holding them would keep the MCP host waiting for EOF forever.
 pub fn spawn_detached(exe: &Path) -> io::Result<()> {
+    spawn_detached_with_args(exe, &["--background"])
+}
+
+/// [`spawn_detached`] with command-line arguments.
+pub fn spawn_detached_with_args(exe: &Path, args: &[&str]) -> io::Result<()> {
     let application = path_to_wide(exe);
-    let mut command_line = to_wide(&format!("\"{}\"", exe.display()));
+    let mut line = format!("\"{}\"", exe.display());
+    for arg in args {
+        if arg.contains(' ') {
+            line.push_str(&format!(" \"{arg}\""));
+        } else {
+            line.push(' ');
+            line.push_str(arg);
+        }
+    }
+    let mut command_line = to_wide(&line);
     // Never pin the agent's project directory for the new process's whole lifetime.
     let directory = exe.parent().map(path_to_wide);
 
@@ -447,7 +461,7 @@ pub const UI_ACCESS_EXE: &str = "clink-overlay.exe";
 /// Windows refuses to create UIAccess processes through `CreateProcess`, which is how MCP hosts
 /// and [`spawn_detached`] start programs, so `clink.exe` stays a regular executable and hands the
 /// daemon role over through the shell. Returns false when the caller has to run the daemon itself.
-pub fn launch_ui_access_copy() -> bool {
+pub fn launch_ui_access_copy(background: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -456,13 +470,247 @@ pub fn launch_ui_access_copy() -> bool {
         return false;
     }
     let file = path_to_wide(&copy);
+    let parameters = to_wide(if background { "--background" } else { "" });
     unsafe {
         let mut info: SHELLEXECUTEINFOW = zeroed();
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
         info.lpFile = file.as_ptr();
+        info.lpParameters = parameters.as_ptr();
         info.nShow = SW_SHOWNORMAL;
         ShellExecuteExW(&mut info) != 0
+    }
+}
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) -> io::Result<()> {
+    let (verb, file) = (to_wide("open"), to_wide(url));
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("could not open {url}")))
+    }
+}
+
+/// Local time of day as `HH:MM`.
+pub fn local_time_label() -> String {
+    let now = local_time();
+    format!("{:02}:{:02}", now.wHour, now.wMinute)
+}
+
+/// Seconds since local midnight.
+pub fn seconds_since_local_midnight() -> u32 {
+    let now = local_time();
+    u32::from(now.wHour) * 3600 + u32::from(now.wMinute) * 60 + u32::from(now.wSecond)
+}
+
+fn local_time() -> SYSTEMTIME {
+    let mut now: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut now) };
+    now
+}
+
+/// A process that can be waited for.
+pub struct ProcessHandle(HANDLE, u32);
+
+impl ProcessHandle {
+    pub fn id(&self) -> u32 {
+        self.1
+    }
+
+    /// Wait until the process exits; false if it is still running after `timeout`.
+    pub fn wait(&self, timeout: std::time::Duration) -> bool {
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        unsafe { WaitForSingleObject(self.0, millis) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The process serving the Named Pipe `pipe`, if any.
+pub fn pipe_server_process(pipe: &str) -> Option<ProcessHandle> {
+    use std::os::windows::io::AsRawHandle;
+
+    let client = (0..100).find_map(|_| {
+        match std::fs::File::options().read(true).write(true).open(pipe) {
+            Ok(client) => Some(Some(client)),
+            // All instances are busy for a moment while the daemon serves another client.
+            Err(err) if err.raw_os_error() == Some(231) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            }
+            Err(_) => Some(None),
+        }
+    })??;
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    (!handle.is_null()).then_some(ProcessHandle(handle, pid))
+}
+
+/// A monitor's usable area (without the taskbar), in physical pixels.
+#[derive(Clone)]
+pub struct MonitorArea {
+    /// Device name, such as `\\.\DISPLAY1`.
+    pub device: String,
+    pub work: RECT,
+    /// Scale factor (1.0 = 96 DPI).
+    pub scale: f32,
+}
+
+/// A connected monitor, for choosing one in the settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorSummary {
+    pub device: String,
+    /// E.g. "Display 2 · 2560 × 1440".
+    pub label: String,
+    pub primary: bool,
+}
+
+/// Where cards go for `choice`, resolved now.
+pub fn resolve_monitor(choice: &MonitorChoice) -> MonitorArea {
+    let monitor = unsafe {
+        match choice {
+            MonitorChoice::Primary => None,
+            MonitorChoice::Cursor => {
+                let mut pointer = POINT { x: 0, y: 0 };
+                (GetCursorPos(&mut pointer) != 0)
+                    .then(|| MonitorFromPoint(pointer, MONITOR_DEFAULTTONULL))
+            }
+            MonitorChoice::ActiveWindow => {
+                let mut window = GetForegroundWindow();
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid);
+                // Our own card may be in front; use the app the user came from.
+                if pid == GetCurrentProcessId() {
+                    window = PREVIOUS_FOREGROUND.load(Ordering::Relaxed) as HWND;
+                }
+                (!window.is_null()).then(|| MonitorFromWindow(window, MONITOR_DEFAULTTONULL))
+            }
+            MonitorChoice::Display(device) => {
+                return monitor_by_device(device).unwrap_or_else(primary_monitor);
+            }
+        }
+    };
+    monitor
+        .filter(|monitor| !monitor.is_null())
+        .and_then(monitor_area)
+        .unwrap_or_else(primary_monitor)
+}
+
+/// The monitor called `device`, if it is connected.
+pub fn monitor_by_device(device: &str) -> Option<MonitorArea> {
+    enumerate_monitors()
+        .into_iter()
+        .filter_map(monitor_area)
+        .find(|area| area.device.eq_ignore_ascii_case(device))
+}
+
+fn primary_monitor() -> MonitorArea {
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    monitor_area(monitor).unwrap_or(MonitorArea {
+        device: String::new(),
+        work: RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
+        scale: 1.0,
+    })
+}
+
+/// Connected monitors, primary first.
+pub fn list_monitors() -> Vec<MonitorSummary> {
+    let mut monitors: Vec<_> = enumerate_monitors()
+        .into_iter()
+        .filter_map(|monitor| {
+            let mut info: MONITORINFOEXW = unsafe { zeroed() };
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
+                return None;
+            }
+            let device = wide_null_terminated_to_string(&info.szDevice);
+            let bounds = info.monitorInfo.rcMonitor;
+            let number = device
+                .trim_start_matches(r"\\.\DISPLAY")
+                .parse::<u32>()
+                .map_or_else(|_| device.clone(), |n| format!("Display {n}"));
+            let primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
+            Some(MonitorSummary {
+                label: format!(
+                    "{number} · {} × {}",
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top
+                ),
+                device,
+                primary,
+            })
+        })
+        .collect();
+    monitors.sort_by_key(|monitor| (!monitor.primary, monitor.device.clone()));
+    monitors
+}
+
+fn enumerate_monitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = unsafe { &mut *(data as *mut Vec<HMONITOR>) };
+        monitors.push(monitor);
+        1
+    }
+    let mut monitors = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect),
+            &mut monitors as *mut _ as LPARAM,
+        )
+    };
+    monitors
+}
+
+fn monitor_area(monitor: HMONITOR) -> Option<MonitorArea> {
+    unsafe {
+        let mut info: MONITORINFOEXW = zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo) == 0 {
+            return None;
+        }
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        let scale = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0
+            && dpi_x > 0
+        {
+            dpi_x as f32 / 96.0
+        } else {
+            1.0
+        };
+        Some(MonitorArea {
+            device: wide_null_terminated_to_string(&info.szDevice),
+            work: info.monitorInfo.rcWork,
+            scale,
+        })
     }
 }
 
@@ -693,9 +941,18 @@ mod tests {
 
     #[test]
     fn live_windows_queries_do_not_panic() {
-        let work = primary_work_area();
-        assert!(work.right > work.left);
-        assert!(work.bottom > work.top);
+        let area = resolve_monitor(&MonitorChoice::Primary);
+        assert!(area.work.right > area.work.left);
+        assert!(area.work.bottom > area.work.top);
+        assert!(area.scale >= 1.0);
+        for choice in [MonitorChoice::Cursor, MonitorChoice::ActiveWindow] {
+            let _ = resolve_monitor(&choice);
+        }
+        let monitors = list_monitors();
+        assert!(monitors.first().is_some_and(|monitor| monitor.primary));
+        assert!(monitor_by_device(&monitors[0].device).is_some());
+        assert!(monitor_by_device(r"\\.\DISPLAY999").is_none());
+        assert_eq!(local_time_label().len(), 5);
         let _state = query_fullscreen_state();
         let origin = detect_origin();
         let _focused = is_origin_focused(&origin);

@@ -16,6 +16,20 @@ pub struct OriginInfo {
     /// Working directory or project label for the calling agent session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_label: Option<String>,
+    /// Name the MCP client gave itself during the handshake (e.g., "claude-code").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+}
+
+impl OriginInfo {
+    /// Short label naming where a request came from, for cards and menus.
+    pub fn display_label(&self) -> String {
+        match (&self.app_name, &self.source_label) {
+            (Some(app), Some(source)) => format!("{app} · {source}"),
+            (Some(name), None) | (None, Some(name)) => name.clone(),
+            (None, None) => "AI agent".to_string(),
+        }
+    }
 }
 
 /// A selectable option presented on an `ask` card.
@@ -43,6 +57,10 @@ pub struct AskRequest {
     pub context: Option<String>,
     #[serde(default)]
     pub origin: OriginInfo,
+    /// How long the caller can wait for an answer. When it runs out the daemon answers
+    /// [`AskResponse::Pending`] and keeps the card open for [`IpcRequest::AskResume`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_limit_ms: Option<u64>,
 }
 
 impl AskRequest {
@@ -68,6 +86,17 @@ pub enum DeferReason {
 pub enum SkipReason {
     /// The originating app is already the active foreground window.
     OriginFocused,
+    /// The user paused notifications for a while.
+    Paused,
+}
+
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OriginFocused => "origin_focused",
+            Self::Paused => "paused",
+        }
+    }
 }
 
 /// Result returned from the daemon to `clink mcp` for an `ask` call.
@@ -87,6 +116,10 @@ pub enum AskResponse {
     Skipped {
         reason: SkipReason,
     },
+    /// Not answered yet: the caller's wait limit ran out, and the card is still open.
+    Pending,
+    /// The question is no longer open, so it cannot be resumed.
+    Expired,
 }
 
 /// Payload sent from `clink mcp` to the daemon when an agent invokes `notify_done`.
@@ -107,23 +140,50 @@ pub enum NotifyDoneResponse {
     Skipped { reason: SkipReason },
 }
 
-/// Top-level IPC request envelope sent from `clink mcp` to the desktop daemon.
+/// Resume waiting for a question that answered [`AskResponse::Pending`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskResumeRequest {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_limit_ms: Option<u64>,
+}
+
+/// Top-level IPC request envelope sent to the desktop daemon by `clink mcp` and the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
+    /// An MCP session finished its handshake.
+    Hello {
+        origin: OriginInfo,
+    },
     Ask(AskRequest),
+    AskResume(AskResumeRequest),
     NotifyDone(NotifyDoneRequest),
+    /// Show the settings window.
+    OpenSettings,
+    /// Exit the daemon. With `restart`, waiting sessions send their questions again once a
+    /// daemon is back, which is how updates keep pending questions.
+    Shutdown {
+        restart: bool,
+    },
 }
 
 /// Top-level IPC response envelope sent from the desktop daemon back to `clink mcp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
-    Pong { version: String },
+    Pong {
+        version: String,
+    },
+    Ok,
     Ask(AskResponse),
     NotifyDone(NotifyDoneResponse),
-    Error { message: String },
+    /// The daemon is restarting: send the same request again once it is back.
+    Retry,
+    Error {
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -139,6 +199,7 @@ mod tests {
             allow_free_text: false,
             context: None,
             origin: OriginInfo::default(),
+            wait_limit_ms: None,
         };
         assert!(req.shows_text_input());
     }
@@ -156,6 +217,7 @@ mod tests {
             allow_free_text: false,
             context: None,
             origin: OriginInfo::default(),
+            wait_limit_ms: None,
         };
         assert!(!req.shows_text_input());
     }
@@ -199,6 +261,7 @@ mod tests {
                 hwnd: Some(999),
                 app_name: Some("T3 Code".into()),
                 source_label: Some("clink".into()),
+                client_name: Some("codex-mcp-client".into()),
             },
         });
         let encoded = serde_json::to_string(&req).unwrap();
